@@ -69,6 +69,12 @@ pub fn readStitched(a: std.mem.Allocator, store: anytype, prefix: []const u8, na
 /// Interleave gate_proj and up_proj in 8-row pairs [gate[0..8], up[0..8], ...] for fused BN=64 qmmf SwiGLU decode.
 /// Returns null if checkpoint tensors are not BF16 or row width is not a multiple of 8.
 pub fn loadInterleavedGateUp(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, width: usize, k: usize, cut: ?Cut) !?wt.Q4 {
+    return loadInterleavedGateUpOpt(a, d, store, prefix, width, k, cut, false);
+}
+
+/// When `prompt_only_fp8` is true (Wave 3 G5 TF_FLASHNEXT_SHARED_FP4=1), stores .fp8g strictly in prompt_native
+/// with native = null so prefill keeps fused W8A8 SwiGLU while decode falls through to .fp4 gate/up with 0 wasted RAM.
+pub fn loadInterleavedGateUpOpt(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, width: usize, k: usize, cut: ?Cut, prompt_only_fp8: bool) !?wt.Q4 {
     var buf: [512]u8 = undefined;
     const g_raw = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.weight", .{prefix}));
     if (g_raw.dtype != .bf16 or !g_raw.is(.bf16, &.{ width, k })) return null;
@@ -90,6 +96,7 @@ pub fn loadInterleavedGateUp(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.S
         @memcpy(out[(2 * ci + 1) * chunk_bytes ..][0..chunk_bytes], u_bytes[ci * chunk_bytes ..][0..chunk_bytes]);
     }
     const t: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ 2 * local_w, k, 1, 1, 1 }, .bytes = out };
+    if (prompt_only_fp8) return try projection.promptOnlyFp8g(a, d, t);
     if (denseFp8Enabled()) return try projection.denseFp8g(a, d, t);
     return try projection.dense(a, d, t);
 }
@@ -100,6 +107,84 @@ fn uploadMicro(a: std.mem.Allocator, d: *const cuda.Driver, value: Micro) !wt.Q4
 
 fn denseFp8Enabled() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_DENSE_FP8", false) catch false;
+}
+
+pub fn gdnFp4Enabled() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_FP4", false) catch false;
+}
+
+pub fn sharedFp4Enabled() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_SHARED_FP4", false) catch false;
+}
+
+pub fn qsaFp4Enabled() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_QSA_FP4", false) catch false;
+}
+
+pub fn headFp4Enabled() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_HEAD_FP4", false) catch false;
+}
+
+/// Load a BF16 projection as dual NVFP4 (decode) + .fp8g (prefill), quantized independently from original BF16.
+/// Non-BF16 checkpoints fall back to the existing `load` loader untouched.
+pub fn loadNvfp4Dual(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {
+    var buf: [512]u8 = undefined;
+    const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
+    if (t.dtype != .bf16) return load(a, d, store, prefix, n, k);
+    if (!t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
+    return projection.denseNvfp4Dual(a, d, t, t);
+}
+
+pub const SplitDual = struct {
+    main: wt.Q4,
+    tail: wt.Q4,
+};
+
+/// Single-pass BF16 stitched loader for Wave 3 G5 split projections (GDN qkvz + b/a, QSA qkv + index_qk_proj):
+/// `main` gets NVFP4 decode [decode_n, k] and full stitched .fp8g prefill [decode_n + tail_n, k] (zero pack copy in prefill);
+/// `tail` stays strictly in .fp8g (if TF_FLASHNEXT_DENSE_FP8=1) or BF16 [tail_n, k] (never quantized to NVFP4).
+pub fn loadStitchedNvfp4Dual(
+    a: std.mem.Allocator,
+    d: *cuda.Driver,
+    store: *wt.Store,
+    prefix: []const u8,
+    decode_names: []const []const u8,
+    decode_n: usize,
+    tail_names: []const []const u8,
+    tail_n: usize,
+    k: usize,
+) !SplitDual {
+    const total_n = try std.math.add(usize, decode_n, tail_n);
+    const total_bytes = try std.math.mul(usize, try std.math.mul(usize, total_n, k), 2);
+    const decode_bytes = try std.math.mul(usize, try std.math.mul(usize, decode_n, k), 2);
+    const tail_bytes = try std.math.mul(usize, try std.math.mul(usize, tail_n, k), 2);
+    const bytes = try a.alloc(u8, total_bytes);
+    defer a.free(bytes);
+    var buf: [512]u8 = undefined;
+    var at: usize = 0;
+    for (decode_names) |name| {
+        const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+        if (t.dtype != .bf16 or t.rank != 2 or t.dim(1) != k or t.bytes.len != try std.math.mul(usize, t.dim(0), k * 2) or t.bytes.len > decode_bytes - at)
+            return error.UnexpectedTensor;
+        @memcpy(bytes[at..][0..t.bytes.len], t.bytes);
+        at += t.bytes.len;
+    }
+    if (at != decode_bytes) return error.UnexpectedTensor;
+    for (tail_names) |name| {
+        const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, name }));
+        if (t.dtype != .bf16 or t.rank != 2 or t.dim(1) != k or t.bytes.len != try std.math.mul(usize, t.dim(0), k * 2) or t.bytes.len > total_bytes - at)
+            return error.UnexpectedTensor;
+        @memcpy(bytes[at..][0..t.bytes.len], t.bytes);
+        at += t.bytes.len;
+    }
+    if (at != total_bytes) return error.UnexpectedTensor;
+    const decode_t: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ decode_n, k, 1, 1, 1 }, .bytes = bytes[0..decode_bytes] };
+    const full_t: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ total_n, k, 1, 1, 1 }, .bytes = bytes };
+    const tail_t: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ tail_n, k, 1, 1, 1 }, .bytes = bytes[decode_bytes..][0..tail_bytes] };
+    var main_q = try projection.denseNvfp4Dual(a, d, decode_t, full_t);
+    errdefer main_q.free();
+    const tail_q = if (denseFp8Enabled()) try projection.denseFp8g(a, d, tail_t) else try projection.dense(a, d, tail_t);
+    return .{ .main = main_q, .tail = tail_q };
 }
 
 pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {

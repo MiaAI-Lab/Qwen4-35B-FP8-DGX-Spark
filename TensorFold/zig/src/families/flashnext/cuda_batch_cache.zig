@@ -31,6 +31,10 @@ pub fn block(self: anytype, lw: anytype, ai: usize) !void {
     const s = self.s;
     const n = self.rows;
     const pa = s.proj;
-    _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+    if (comptime @hasField(@TypeOf(lw.*), "proj_idx") and @hasDecl(@TypeOf(self.*), "projectSplit")) {
+        try self.projectSplit(lw.proj, lw.proj_idx, pa, n, lw.heads.projN());
+    } else {
+        _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+    }
     try rows(self, lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao });
 }

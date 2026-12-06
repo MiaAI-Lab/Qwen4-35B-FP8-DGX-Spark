@@ -26,6 +26,7 @@ pub const Identity = extern struct {
     dense_fp8: u64 = 0,
     hc_fp8: u64 = 0,
     head_fp8: u64 = 0,
+    head_fp4: u64 = 0,
     kv8: u64 = 0,
 };
 
@@ -59,6 +60,7 @@ pub fn identityWorld(a: std.mem.Allocator, io: std.Io, dir: []const u8, context:
     const dense_fp8 = env.read(bool, "TF_FLASHNEXT_DENSE_FP8", false) catch false;
     const hc_fp8 = env.read(bool, "TF_FLASHNEXT_HC_FP8", dense_fp8) catch dense_fp8;
     const head_fp8 = env.read(bool, "TF_FLASHNEXT_HEAD_FP8", false) catch false;
+    const head_fp4 = env.read(bool, "TF_FLASHNEXT_HEAD_FP4", false) catch false;
     return .{
         .config = try fileHash(a, io, config),
         .index = try fileHash(a, io, index),
@@ -73,6 +75,7 @@ pub fn identityWorld(a: std.mem.Allocator, io: std.Io, dir: []const u8, context:
         .dense_fp8 = @intFromBool(dense_fp8),
         .hc_fp8 = @intFromBool(hc_fp8),
         .head_fp8 = @intFromBool(head_fp8),
+        .head_fp4 = @intFromBool(head_fp4),
         .kv8 = @intFromBool(kv8),
     };
 }

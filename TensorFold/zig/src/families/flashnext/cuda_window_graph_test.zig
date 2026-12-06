@@ -207,6 +207,7 @@ test "window graph keys: a length, a request or a lane moves in place; the score
         windowKey(lane0, 100, 3, hooks), // no score grid yet: other kernels
         windowKey(lane0, 9000, 4, hooks),
         windowKey(lane0, 9000, 3, .{ .logits = .all, .logits_out = 0x6000, .streams = 0x8000, .host_logits = false }),
+        windowKey(lane0, 9000, 3, .{ .logits = .all, .logits_out = 0x6000, .host_logits = false, .prompt = true }),
     };
     for (other) |k| try t.expect(!std.meta.eql(wg.slotOf(base), wg.slotOf(k)));
     var kept: parts.Keep = .{};

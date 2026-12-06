@@ -62,8 +62,10 @@ pub const Layer = struct {
     attn_hc: HcW,
     mlp_hc: HcW,
     proj: Q4,
-    /// Optional split DeltaNet [in_proj_b, in_proj_a] (64 rows, sk=1) when TF_FLASHNEXT_GDN_SPLIT_BA=1; proj then holds [qkv, z] (12288 rows).
+    /// Optional split DeltaNet [in_proj_b, in_proj_a] (64 rows, sk=1) when TF_FLASHNEXT_GDN_SPLIT_BA=1 or TF_FLASHNEXT_GDN_FP4=1; proj then holds [qkv, z] (12288 rows).
     proj_ba: ?Q4 = null,
+    /// Optional split QSA indexer.index_qk_proj (640 rows, strictly .fp8g/BF16) when TF_FLASHNEXT_QSA_FP4=1; proj then holds [q, k, v] (9216 rows) in NVFP4 decode + full 9856 .fp8g prompt.
+    proj_idx: ?Q4 = null,
     out: Q4,
     router: cuda.DeviceBuffer,
     linear: bool,
@@ -97,6 +99,7 @@ pub const Layer = struct {
         self.mlp_hc.free();
         self.proj.free();
         if (self.proj_ba) |*ba| ba.free();
+        if (self.proj_idx) |*idx| idx.free();
         self.out.free();
         self.router.free();
         self.cw.free();
@@ -270,15 +273,15 @@ pub fn loadLayer(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Str
 pub fn loadLayerRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, layer: usize, world: usize, rank: usize, pocket: ?*Pocket) !Layer {
     var buf: [80]u8 = undefined;
     const base = try std.fmt.bufPrint(&buf, "language_model.model.layers.{d}", .{layer});
-    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linearLayer(layer), layer == ple_layer, world, rank, pocket);
+    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linearLayer(layer), layer == ple_layer, world, rank, pocket, false);
 }
 
 /// The decoder layer under `base` (the MTP head's "language_model.mtp.layers.0": full attention, no n-gram branch).
 pub fn loadLayerAt(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool) !Layer {
-    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linear, with_ple, 1, 0, null);
+    return loadLayerAtRank(gpa, driver, stream, store, pack_fn, base, linear, with_ple, 1, 0, null, true);
 }
 
-fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool, world: usize, rank: usize, pocket: ?*Pocket) !Layer {
+fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream, store: *Store, pack_fn: cuda.Function, base: []const u8, linear: bool, with_ple: bool, world: usize, rank: usize, pocket: ?*Pocket, is_mtp: bool) !Layer {
     // decided before any view is held: deciding maps layer 0's shard; the split divides heads and row-parallel out_proj/o_proj input cols
     const heads = try dense_split.heads(store, world);
     const cut: ?Cut = if (!heads.eql(.full)) try Cut.init(gdn.value_dim, world, rank) else null;
@@ -332,6 +335,8 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
     var iks_b = deadBuf(driver);
     var proj_ba_q: ?Q4 = null;
     errdefer if (proj_ba_q) |*ba| ba.free();
+    var proj_idx_q: ?Q4 = null;
+    errdefer if (proj_idx_q) |*idx| idx.free();
     var key_q = Q4.empty(driver);
     var val_q = Q4.empty(driver);
     errdefer key_q.free();
@@ -357,13 +362,26 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         var pre_buf: [120]u8 = undefined;
         @memcpy(pre_buf[0..pre.len], pre);
         const lp = pre_buf[0..pre.len];
+        const gdn_fp4 = !is_mtp and cut == null and world == 1 and projections.gdnFp4Enabled();
         if (cut != null) {
             const st = try heads_cut.delta(heads, at);
             proj_q = try projections.loadStitchedCut(gpa, driver, store, lp, &heads_cut.delta_parts, &st.ranges, st.n, dims, st.sk);
         } else {
             const split_ba = try @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_SPLIT_BA", true);
             const qkv_dtype = (try store.tensor(try std.fmt.bufPrint(&buf, "{s}.in_proj_qkv.weight", .{lp}))).dtype;
-            if (split_ba and (qkv_dtype == .bf16 or qkv_dtype == .f8_e4m3)) {
+            if (gdn_fp4 and qkv_dtype == .bf16) {
+                // Tier A1 (G5): qkv+z in NVFP4 decode + full 12352 .fp8g prompt copy; keep in_proj_{b,a} strictly .fp8g/BF16!
+                var sd = try projections.loadStitchedNvfp4Dual(gpa, driver, store, lp, &.{ ".in_proj_qkv", ".in_proj_z" }, gdn.conv_dim + gdn.value_dim, &.{ ".in_proj_b", ".in_proj_a" }, 2 * gdn.nv, dims);
+                errdefer {
+                    sd.main.free();
+                    sd.tail.free();
+                }
+                if (sd.main.native) |nw| sd.main.native = try cuda.qmmf.pinned(nw, 1);
+                if (sd.main.prompt_native) |pw| sd.main.prompt_native = try cuda.qmmf.pinned(pw, 1);
+                if (sd.tail.native) |nw| sd.tail.native = try cuda.qmmf.pinned(nw, 1);
+                proj_q = sd.main;
+                proj_ba_q = sd.tail;
+            } else if (split_ba and (qkv_dtype == .bf16 or qkv_dtype == .f8_e4m3)) {
                 proj_q = try projections.loadStitched(gpa, driver, store, lp, &.{ ".in_proj_qkv", ".in_proj_z" }, gdn.conv_dim + gdn.value_dim, dims);
                 var ba = try projections.loadStitched(gpa, driver, store, lp, &.{ ".in_proj_b", ".in_proj_a" }, 2 * gdn.nv, dims);
                 errdefer ba.free();
@@ -376,7 +394,12 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
             }
         }
         const out_name = try std.fmt.bufPrint(&buf, "{s}.out_proj", .{lp});
-        out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, gdn.value_dim, c, .cols) else try projections.load(gpa, driver, store, out_name, dims, gdn.value_dim);
+        out_q = if (cut) |c|
+            try projections.loadCut(gpa, driver, store, out_name, dims, gdn.value_dim, c, .cols)
+        else if (gdn_fp4)
+            try projections.loadNvfp4Dual(gpa, driver, store, out_name, dims, gdn.value_dim)
+        else
+            try projections.load(gpa, driver, store, out_name, dims, gdn.value_dim);
         const conv = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{lp}));
         if (conv.bytes.len != gdn.conv_dim * gdn.taps * 2) return error.UnexpectedTensor;
         if (cut != null) {
@@ -399,12 +422,25 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         var pre_buf: [120]u8 = undefined;
         @memcpy(pre_buf[0..pre.len], pre);
         const ap = pre_buf[0..pre.len];
+        const qsa_fp4 = !is_mtp and cut == null and world == 1 and projections.qsaFp4Enabled();
         if (cut != null) {
             const st = try heads_cut.attention(heads, at);
             proj_q = try projections.loadStitchedCut(gpa, driver, store, ap, &heads_cut.attention_parts, &st.ranges, st.n, dims, st.sk);
+        } else if (qsa_fp4 and (try store.tensor(try std.fmt.bufPrint(&buf, "{s}.q_proj.weight", .{ap}))).dtype == .bf16) {
+            // Tier B (G5): qkv in NVFP4 decode + full 9856 .fp8g prompt copy; keep index_qk_proj strictly .fp8g/BF16 for 512K needles!
+            const idx_n = wt.index_heads * index_dim + index_dim;
+            const qkv_n = proj_n - idx_n;
+            const sd = try projections.loadStitchedNvfp4Dual(gpa, driver, store, ap, &.{ ".q_proj", ".k_proj", ".v_proj" }, qkv_n, &.{".indexer.index_qk_proj"}, idx_n, dims);
+            proj_q = sd.main;
+            proj_idx_q = sd.tail;
         } else proj_q = try projections.loadStitched(gpa, driver, store, ap, &heads_cut.attention_parts, proj_n, dims);
         const out_name = try std.fmt.bufPrint(&buf, "{s}.o_proj", .{ap});
-        out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, out_k, c, .cols) else try projections.load(gpa, driver, store, out_name, dims, out_k);
+        out_q = if (cut) |c|
+            try projections.loadCut(gpa, driver, store, out_name, dims, out_k, c, .cols)
+        else if (qsa_fp4)
+            try projections.loadNvfp4Dual(gpa, driver, store, out_name, dims, out_k)
+        else
+            try projections.load(gpa, driver, store, out_name, dims, out_k);
         const qn = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.q_norm.weight", .{ap})));
         defer gpa.free(qn);
         const kn = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.k_norm.weight", .{ap})));
@@ -451,7 +487,8 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         defer gpa.free(tffpw_path);
         native_experts = try @import("cuda_tfq3.zig").loadMixedRank(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").expectedLayer(root), world, rank, cut != null);
     } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root})) or store.has(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}))) {
-        native_experts = try mixed.load(gpa, driver, store, mlp_root, world, rank, cut != null);
+        const allow_shared_fp4 = !is_mtp and world == 1 and cut == null and projections.sharedFp4Enabled();
+        native_experts = try mixed.loadOpt(gpa, driver, store, mlp_root, world, rank, cut != null, allow_shared_fp4);
     } else {
         if (world != 1 or rank != 0) return error.UnsupportedQuantization;
         const legacy = legacy_block: {
@@ -494,6 +531,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         .mlp_hc = mlp_hc,
         .proj = proj_q,
         .proj_ba = proj_ba_q,
+        .proj_idx = proj_idx_q,
         .out = out_q,
         .router = router_b,
         .linear = linear,

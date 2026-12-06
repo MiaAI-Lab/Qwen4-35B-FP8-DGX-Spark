@@ -147,6 +147,7 @@ pub const Key = struct {
         const qh: usize = if (@hasField(S, "heads")) seq.heads.q else 16;
         var h: Hash = .{};
         h.geometry(.atRowsHeads(pos0 + rows, seq.cap, rows, qh, 32768));
+        h.fixed(@intFromBool(hooks.prompt));
         h.values(&[_]u64{ seq.gen, seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams });
         if (retainSettleGraphs()) {
             var parity: u64 = 0;

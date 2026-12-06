@@ -145,8 +145,33 @@ pub fn Pass(comptime Tri: type) type {
 
         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
-            if (try zs.lane(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk)) |one| return one;
-            return tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk);
+            if (try zs.laneFor(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk, self.hooks.prompt)) |one| return one;
+            return tiles.matmulFor(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, self.hooks.prompt);
+        }
+
+        /// Project `main` (+ optional `tail` kept out of FP4/wave-tail) into `dst` [n, full_n] BF16.
+        /// Uses a single full launch when `hooks.prompt` activates a dual full-width prefill copy (`active.n == full_n`).
+        pub fn projectSplit(self: *Self, main_w: Q4, tail_opt: ?Q4, dst: u64, n: usize, full_n: usize) !void {
+            const s = self.s;
+            const active = main_w.activeWeight(n, self.hooks.prompt);
+            const use_split = tail_opt != null and !(self.hooks.prompt and active != null and active.?.n == full_n);
+            if (use_split) {
+                const tail = tail_opt.?;
+                const main_n: usize = if (active) |nw| nw.n else main_w.n;
+                if (n == 1) {
+                    _ = try self.lane(s.mixed, s.xsm, main_w, dst, s.dummy, 1, 1);
+                    _ = try self.lane(s.mixed, s.xsm, tail, dst + main_n * 2, s.dummy, 1, 1);
+                } else {
+                    const main_bytes = std.mem.alignForward(usize, n * main_n * 2, 256);
+                    std.debug.assert(main_bytes + n * tail.n * 2 <= (s.cap + 1) * s.slots * dims * 4);
+                    const tail_tmp = s.y + main_bytes;
+                    _ = try self.lane(s.mixed, s.xsm, main_w, s.y, s.dummy, n, 1);
+                    _ = try self.lane(s.mixed, s.xsm, tail, tail_tmp, s.dummy, n, 1);
+                    try ops.gdnPackProj(self.k, self.stream, s.y, tail_tmp, dst, n, main_n, tail.n);
+                }
+            } else {
+                _ = try self.lane(s.mixed, s.xsm, main_w, dst, s.dummy, n, 1);
+            }
         }
         pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
             return ops.sumSlices(self.k, self.stream, part, out, bf16, n, sk);
@@ -284,9 +309,9 @@ pub fn Pass(comptime Tri: type) type {
             // the rows' n-gram embeddings (host gathers from the mapped table) are already uploaded by `stage`
             _ = ids;
             _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
-            if (lw.val.native) |vw| {
+            if (lw.val.activeWeight(n, self.hooks.prompt)) |vw| {
                 // Native FP8/NVFP4 lane writes BF16 directly into s.ple_vals (reuse W8A8 fp8_q when key just quantized s.ple_emb).
-                const reuse = if (lw.key.native) |kw|
+                const reuse = if (lw.key.activeWeight(n, self.hooks.prompt)) |kw|
                     kw.mode == .fp8g and vw.mode == .fp8g and
                         (self.k.native_lane.usesPromptFp8g(n, kw) or self.k.native_lane.usesMidFp8g(n, kw))
                 else
@@ -341,23 +366,8 @@ pub fn Pass(comptime Tri: type) type {
             const g = try self.k.gdnSet(h); // before any launch: the full kernels, or the _h8 twins for a rank's half
             const pw = h.projWidth();
             const cd = h.convDim();
-            if (lw.proj_ba) |ba| {
-                // Serial on self.stream with PDL (no s.side.stream, avoiding l.fp8_q / s.native_part races).
-                const qkvz_n = lw.proj.n;
-                if (n == 1) {
-                    _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, 1, 1);
-                    _ = try self.lane(s.mixed, s.xsm, ba, s.proj + qkvz_n * 2, s.dummy, 1, 1);
-                } else {
-                    const qkvz_bytes = std.mem.alignForward(usize, n * qkvz_n * 2, 256);
-                    std.debug.assert(qkvz_bytes + n * ba.n * 2 <= (s.cap + 1) * s.slots * dims * 4);
-                    const ba_tmp = s.y + qkvz_bytes;
-                    _ = try self.lane(s.mixed, s.xsm, lw.proj, s.y, s.dummy, n, 1);
-                    _ = try self.lane(s.mixed, s.xsm, ba, ba_tmp, s.dummy, n, 1);
-                    try ops.gdnPackProj(self.k, self.stream, s.y, ba_tmp, s.proj, n, qkvz_n, ba.n);
-                }
-            } else {
-                _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
-            }
+            // Serial on self.stream with PDL (no s.side.stream, avoiding l.fp8_q / s.native_part races).
+            try self.projectSplit(lw.proj, lw.proj_ba, s.proj, n, pw);
             const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
             const cuts = try marks.cuts(self, li, fused);
             if (fused and keep.log != 0) return error.UnexpectedTensor;
@@ -383,7 +393,8 @@ pub fn Pass(comptime Tri: type) type {
             var out_q_ptr: u64 = 0;
             var out_s_ptr: u64 = 0;
             var out_reuse_q = false;
-            if (lw.out.native) |nw| {
+            const active_out = lw.out.activeWeight(n, self.hooks.prompt);
+            if (active_out) |nw| {
                 const nl = self.k.native_lane;
                 if (nw.mode == .fp8g and (lw.dense_cut != null or self.zero_slices) and (nl.usesPromptFp8g(n, nw) or nl.usesMidFp8g(n, nw))) {
                     if (nl.fp8_q) |buf| {
@@ -399,7 +410,7 @@ pub fn Pass(comptime Tri: type) type {
             if (use_wy3) {
                 const st = self.seq.state[li].ptr;
                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
-                const xs_ptr: u64 = if (lw.out.native != null) 0 else s.gxs;
+                const xs_ptr: u64 = if (active_out != null) 0 else s.gxs;
                 const bf16_out: u64 = if (out_q_ptr != 0) 0 else s.gout;
                 try gdn_fused.launchWy3(g.wy3_prep, g.wy3_recur, g.wy3_recur_c2, g.wy3_out, self.stream, in, n, s.y, bf16_out, xs_ptr, true, self.k.native_lane.pdl and self.k.sms >= 96, self.k.native_lane.clusters, out_q_ptr, out_s_ptr);
                 out_reuse_q = out_q_ptr != 0;
@@ -460,7 +471,7 @@ pub fn Pass(comptime Tri: type) type {
             }
             var shifted_in_norm = false;
             if (!fused or (use_wy and !use_wy3 and !use_wy_norm)) {
-                const xs_ptr: u64 = if (lw.out.native != null) 0 else s.gxs;
+                const xs_ptr: u64 = if (active_out != null) 0 else s.gxs;
                 const norm_pdl = self.k.native_lane.pdl and (!use_wy or self.k.sms >= 96);
                 if (lanes_deferred_shift) {
                     const tp: u64 = s.gdn_lanes_tab + li * @sizeOf(gdn_lanes.GdnLanes);
@@ -543,14 +554,15 @@ pub fn Pass(comptime Tri: type) type {
             const pa = s.proj;
             const h = lw.heads;
             const pn = h.projN();
-            _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+            try self.projectSplit(lw.proj, lw.proj_idx, pa, n, pn);
             const qw2 = h.q * 2 * head_dim;
             const kw = h.kv * head_dim;
             try self.copyCols(pa, pn, keep.pq, qw2, qw2, n);
             try self.copyCols(pa + qw2 * 2, pn, keep.pk, kw, kw, n);
             try self.copyCols(pa + (qw2 + kw) * 2, pn, keep.pv, kw, kw, n);
             const gated = if (keep.gated != 0) keep.gated else s.gated;
-            const gate_xs: u64 = if (lw.out.native != null and (comptime @hasDecl(@TypeOf(self.tri), "gateOwned")) and self.tri.gateOwned()) 0 else s.gxs_attn;
+            const active_out = lw.out.activeWeight(n, self.hooks.prompt);
+            const gate_xs: u64 = if (active_out != null and (comptime @hasDecl(@TypeOf(self.tri), "gateOwned")) and self.tri.gateOwned()) 0 else s.gxs_attn;
             var gate_done = false;
             var attn_reuse_q = false;
             if (self.lanes_attn) {
@@ -583,7 +595,7 @@ pub fn Pass(comptime Tri: type) type {
                 var out_q_ptr: u64 = 0;
                 var out_s_ptr: u64 = 0;
                 if (keep.gated == 0 and gate_xs == 0) {
-                    if (lw.out.native) |nw| {
+                    if (active_out) |nw| {
                         const nl = self.k.native_lane;
                         if (nw.mode == .fp8g and (lw.dense_cut != null or self.zero_slices) and (nl.usesPromptFp8g(n, nw) or nl.usesMidFp8g(n, nw))) {
                             if (nl.fp8_q) |buf| {
@@ -932,7 +944,7 @@ pub fn Pass(comptime Tri: type) type {
             const mlp_fuses = hc.fusesTarget(self, lw.mlp_hc, n, keep.mlp_hc);
             self.defer_out_ipc = keep.mix_branch == 0 and !will_break and mlp_fuses;
             self.defer_out_ar2 = keep.mix_branch == 0 and !will_break and !mlp_fuses and dims == 2048 and streams == 4;
-            self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
+            self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.activeWeight(n, self.hooks.prompt) != null);
             if (lw.linear) {
                 try self.gdnBlock(lw, layer, loop.gdnSlot(pass_idx, layer), keep);
             } else if (will_break and !self.lanes_attn and self.lanes.len == 0 and keep.mix_branch == 0 and keep.pq == 0 and keep.pk == 0 and keep.pv == 0 and keep.gated == 0) {

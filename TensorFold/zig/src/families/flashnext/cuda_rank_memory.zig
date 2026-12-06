@@ -6,7 +6,44 @@ const wt = @import("cuda_prompt_wt.zig");
 const dense_split = @import("cuda_dense_split.zig");
 const Entry = core.safetensors.Entry;
 
+pub const G5Flags = struct {
+    gdn_fp4: bool = false,
+    shared_fp4: bool = false,
+    qsa_fp4: bool = false,
+    head_fp4: bool = false,
+    dense_fp8: bool = false,
+
+    pub fn fromEnv() G5Flags {
+        const pl = @import("cuda_projection_load.zig");
+        return .{
+            .gdn_fp4 = pl.gdnFp4Enabled(),
+            .shared_fp4 = pl.sharedFp4Enabled(),
+            .qsa_fp4 = pl.qsaFp4Enabled(),
+            .head_fp4 = pl.headFp4Enabled(),
+            .dense_fp8 = @import("sys").environment.read(bool, "TF_FLASHNEXT_DENSE_FP8", false) catch false,
+        };
+    }
+};
+
+fn fp4PackedBytes(n: usize, k: usize) !u64 {
+    const npad: u64 = cuda.nvfp4.padded(n);
+    const codes = try std.math.mul(u64, npad, k / 2);
+    const scales = try std.math.mul(u64, npad, k / 16);
+    return std.math.add(u64, codes, scales);
+}
+
+fn fp8gPackedBytes(n: usize, k: usize) !u64 {
+    const npad: u64 = cuda.fp8.padded(n);
+    const codes = try std.math.mul(u64, npad, k);
+    const scales = try std.math.mul(u64, npad, (k / 64) * 4);
+    return std.math.add(u64, codes, scales);
+}
+
 pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize) !u64 {
+    return estimateWith(a, io, dir, world, rank, G5Flags.fromEnv());
+}
+
+pub fn estimateWith(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize, rank: usize, g5: G5Flags) !u64 {
     if ((world != 1 and world != 2 and world != 4) or rank >= world) return error.BadRank;
     var store = try wt.Store.open(a, io, dir);
     defer store.deinit();
@@ -25,13 +62,17 @@ pub fn estimate(a: std.mem.Allocator, io: std.Io, dir: []const u8, world: usize,
         defer file.close(io);
         var tensors = file.names.iterator();
         while (tensors.next()) |tensor| {
-            total = try std.math.add(u64, total, try tensorBytes(tensor.key_ptr.*, tensor.value_ptr.*, world, rank, split));
+            total = try std.math.add(u64, total, try tensorBytesWith(tensor.key_ptr.*, tensor.value_ptr.*, world, rank, split, g5));
         }
     }
     return total;
 }
 
 fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: bool) !u64 {
+    return tensorBytesWith(name, e, world, rank, split, .{});
+}
+
+fn tensorBytesWith(name: []const u8, e: Entry, world: usize, rank: usize, split: bool, g5: G5Flags) !u64 {
     const bytes: u64 = e.end - e.begin;
     if (wt.hostOnly(name)) return 0;
     if (split) if (try dense_split.headBytes(name, e, world)) |cut| return cut;
@@ -55,7 +96,46 @@ fn tensorBytes(name: []const u8, e: Entry, world: usize, rank: usize, split: boo
     }
     if (e.dtype == .bf16 and e.rank == 2 and std.mem.endsWith(u8, name, ".weight")) {
         if (std.mem.indexOf(u8, name, ".mlp.gate.") != null or std.mem.indexOf(u8, name, ".shared_expert_gate.") != null) return bytes;
-        return try std.math.mul(u64, try std.math.mul(u64, cuda.nvfp4.padded(e.dim(0)), e.dim(1)), 2);
+        const n = e.dim(0);
+        const k = e.dim(1);
+        const bf16_b = try std.math.mul(u64, try std.math.mul(u64, cuda.nvfp4.padded(n), k), 2);
+        if (k % 64 == 0) {
+            if (g5.head_fp4 and (std.mem.eql(u8, name, "lm_head.weight") or std.mem.eql(u8, name, "language_model.lm_head.weight"))) {
+                return fp4PackedBytes(n, k);
+            }
+            if (world == 1 and !split and !std.mem.startsWith(u8, name, "mtp.")) {
+                if (g5.gdn_fp4 and std.mem.indexOf(u8, name, ".linear_attn.") != null) {
+                    if (std.mem.endsWith(u8, name, ".in_proj_qkv.weight") or std.mem.endsWith(u8, name, ".in_proj_z.weight") or std.mem.endsWith(u8, name, ".out_proj.weight")) {
+                        return std.math.add(u64, try fp4PackedBytes(n, k), try fp8gPackedBytes(n, k));
+                    }
+                    if (std.mem.endsWith(u8, name, ".in_proj_b.weight") or std.mem.endsWith(u8, name, ".in_proj_a.weight")) {
+                        const tail_b = if (g5.dense_fp8) try fp8gPackedBytes(n, k) else bf16_b;
+                        return std.math.add(u64, tail_b, try fp8gPackedBytes(n, k));
+                    }
+                }
+                if (g5.qsa_fp4 and std.mem.indexOf(u8, name, ".self_attn.") != null) {
+                    if (std.mem.endsWith(u8, name, ".q_proj.weight") or std.mem.endsWith(u8, name, ".k_proj.weight") or std.mem.endsWith(u8, name, ".v_proj.weight") or std.mem.endsWith(u8, name, ".o_proj.weight")) {
+                        return std.math.add(u64, try fp4PackedBytes(n, k), try fp8gPackedBytes(n, k));
+                    }
+                    if (std.mem.endsWith(u8, name, ".indexer.index_qk_proj.weight")) {
+                        const tail_b = if (g5.dense_fp8) try fp8gPackedBytes(n, k) else bf16_b;
+                        return std.math.add(u64, tail_b, try fp8gPackedBytes(n, k));
+                    }
+                }
+                if (g5.shared_fp4 and std.mem.indexOf(u8, name, ".mlp.shared_expert.") != null) {
+                    const fp4_b = try fp4PackedBytes(n, k);
+                    const fp8_b = try fp8gPackedBytes(n, k);
+                    if (std.mem.endsWith(u8, name, ".gate_proj.weight") or std.mem.endsWith(u8, name, ".up_proj.weight")) {
+                        // Decode NVFP4 + fallback prefill .fp8g + interleaved prompt-only shared_gu .fp8g.
+                        return std.math.add(u64, fp4_b, try std.math.mul(u64, fp8_b, 2));
+                    }
+                    if (std.mem.endsWith(u8, name, ".down_proj.weight")) {
+                        return std.math.add(u64, fp4_b, fp8_b);
+                    }
+                }
+            }
+        }
+        return bf16_b;
     }
     if (e.dtype == .bf16 and centered(name)) return try std.math.mul(u64, bytes, 2);
     return bytes;
@@ -138,4 +218,20 @@ test "shared output-row cuts include padded gate/up rows and full-input down row
         try std.testing.expectEqual(@as(u64, 384 * 2560 * 2), try tensorBytes("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", up, 2, rank, true));
         try std.testing.expectEqual(@as(u64, 1280 * 640 * 2), try tensorBytes("model.language_model.layers.0.mlp.shared_expert.down_proj.weight", down, 2, rank, true));
     }
+}
+
+test "G5 dual-copy admission accounting includes NVFP4 decode and dual .fp8g prefill bytes" {
+    const all: G5Flags = .{ .gdn_fp4 = true, .shared_fp4 = true, .qsa_fp4 = true, .head_fp4 = true, .dense_fp8 = true };
+    const qkv: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 8192, 2048, 1, 1, 1 }, .begin = 0, .end = 8192 * 2048 * 2 };
+    const gdn_got = try tensorBytesWith("language_model.model.layers.0.linear_attn.in_proj_qkv.weight", qkv, 1, 0, false, all);
+    try std.testing.expectEqual(try fp4PackedBytes(8192, 2048) + try fp8gPackedBytes(8192, 2048), gdn_got);
+    const gate: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 512, 2048, 1, 1, 1 }, .begin = 0, .end = 512 * 2048 * 2 };
+    const sh_got = try tensorBytesWith("language_model.model.layers.0.mlp.shared_expert.gate_proj.weight", gate, 1, 0, false, all);
+    try std.testing.expectEqual(try fp4PackedBytes(512, 2048) + 2 * try fp8gPackedBytes(512, 2048), sh_got);
+    const idx: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 640, 2048, 1, 1, 1 }, .begin = 0, .end = 640 * 2048 * 2 };
+    const idx_got = try tensorBytesWith("language_model.model.layers.3.self_attn.indexer.index_qk_proj.weight", idx, 1, 0, false, all);
+    try std.testing.expectEqual(2 * try fp8gPackedBytes(640, 2048), idx_got);
+    const head: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 248320, 2048, 1, 1, 1 }, .begin = 0, .end = 248320 * 2048 * 2 };
+    const head_got = try tensorBytesWith("language_model.lm_head.weight", head, 1, 0, false, all);
+    try std.testing.expectEqual(try fp4PackedBytes(248320, 2048), head_got);
 }

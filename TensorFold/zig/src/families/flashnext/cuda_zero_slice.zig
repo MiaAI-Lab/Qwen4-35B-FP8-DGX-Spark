@@ -12,11 +12,18 @@ pub fn spends(native: bool, sk: usize, m: usize, n: usize, cap: usize) bool {
 
 /// Pass.lane into s.part: spends the zero slice as it must; `zero` and native: one slice, no clears (1), else null.
 pub fn lane(k: *const parts.Kernels, stream: cuda.Stream, s: *parts.Scratch, zero: bool, x: u64, w: wt.Q4, part: u64, m: usize, sk: usize) !?usize {
+    return laneFor(k, stream, s, zero, x, w, part, m, sk, false);
+}
+
+/// Pass.lane into s.part selecting decode vs prefill native weight via `w.activeWeight(m, is_prompt)`.
+pub fn laneFor(k: *const parts.Kernels, stream: cuda.Stream, s: *parts.Scratch, zero: bool, x: u64, w: wt.Q4, part: u64, m: usize, sk: usize, is_prompt: bool) !?usize {
     if (part != s.part) return null;
-    if (spends(w.native != null, sk, m, w.n, s.cap)) s.part_zero = false;
-    const native = w.native orelse return null;
+    const maybe = w.activeWeight(m, is_prompt);
+    const wn: usize = if (maybe) |nw| nw.n else w.n;
+    if (spends(maybe != null, sk, m, wn, s.cap)) s.part_zero = false;
+    const native = maybe orelse return null;
     if (!zero or sk == 1) return null;
-    try k.nativeMatmul(stream, x, w.k, m, native, part, s.native_part, .f32);
+    try k.nativeMatmul(stream, x, native.k, m, native, part, s.native_part, .f32);
     return 1;
 }
 
