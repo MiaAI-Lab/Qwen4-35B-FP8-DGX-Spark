@@ -203,10 +203,12 @@ __global__ void __launch_bounds__(WARPS * 32)
                         const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                         float limit, int skip) {
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  qmm_frag::grid_wait();
   const int units = __ldg(counts) * NB;
   for (int unit = blockIdx.x * WARPS + (threadIdx.x >> 5); unit < units; unit += gridDim.x * WARPS)
     unit_full<M, EPI, WARPS>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB, items,
                              members, out, N, limit, skip);
+  qmm_frag::grid_launch();
 }
 
 // The decode form's units dealt in equal waves: ceil(units / waves) warps run, the others leave at once.
@@ -217,14 +219,22 @@ __global__ void __launch_bounds__(WARPS * 32)
                        const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                        float limit, int skip) {
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  qmm_frag::grid_wait();
   const int units = __ldg(counts) * NB;
-  if (units == 0) return;  // no items: no wave to divide by
+  if (units == 0) {
+    qmm_frag::grid_launch();
+    return;  // no items: no wave to divide by
+  }
   const int warps = gridDim.x * WARPS, waves = (units + warps - 1) / warps;
   const int run = (units + waves - 1) / waves, w = blockIdx.x * WARPS + (threadIdx.x >> 5);
-  if (w >= run) return;
+  if (w >= run) {
+    qmm_frag::grid_launch();
+    return;
+  }
   for (int unit = w; unit < units; unit += run)
     unit_full<M, EPI, WARPS>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB, items,
                              members, out, N, limit, skip);
+  qmm_frag::grid_launch();
 }
 
 // Half a unit's stage: the lane's words of n8 tiles 2jh and 2jh + 1, all its scales, its inputs.
@@ -300,6 +310,7 @@ __global__ void __launch_bounds__(WARPS * 32)
                       float limit, int skip) {
   TF_RING_STORAGE Ring<M, WARPS, uint2> ring;
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, wi = threadIdx.x >> 5;
+  qmm_frag::grid_wait();
   const int units = __ldg(counts) * NB * 2;
   for (int unit = blockIdx.x * WARPS + wi; unit < units; unit += gridDim.x * WARPS) {
     const int it = unit / (NB * 2), rest = unit - it * NB * 2, cb = rest >> 1, jh = rest & 1;
@@ -330,6 +341,7 @@ __global__ void __launch_bounds__(WARPS * 32)
       epilogue_half<EPI, M>(acc, out, N, cb * COLS + 16 * jh + 2 * t, pr0, pr1, v0, v1, limit);
     }
   }
+  qmm_frag::grid_launch();
 }
 
 // The prompt form's tile: 16 RT rows a warp, WM x WN warps (BM pairs of one item by WN 32-column blocks a CTA).

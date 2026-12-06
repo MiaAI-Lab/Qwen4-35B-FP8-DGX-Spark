@@ -62,6 +62,8 @@ pub const Layer = struct {
     attn_hc: HcW,
     mlp_hc: HcW,
     proj: Q4,
+    /// Optional split DeltaNet [in_proj_b, in_proj_a] (64 rows, sk=1) when TF_FLASHNEXT_GDN_SPLIT_BA=1; proj then holds [qkv, z] (12288 rows).
+    proj_ba: ?Q4 = null,
     out: Q4,
     router: cuda.DeviceBuffer,
     linear: bool,
@@ -94,6 +96,7 @@ pub const Layer = struct {
         self.attn_hc.free();
         self.mlp_hc.free();
         self.proj.free();
+        if (self.proj_ba) |*ba| ba.free();
         self.out.free();
         self.router.free();
         self.cw.free();
@@ -327,6 +330,8 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
     var ks_b = deadBuf(driver);
     var is_b = deadBuf(driver);
     var iks_b = deadBuf(driver);
+    var proj_ba_q: ?Q4 = null;
+    errdefer if (proj_ba_q) |*ba| ba.free();
     var key_q = Q4.empty(driver);
     var val_q = Q4.empty(driver);
     errdefer key_q.free();
@@ -355,7 +360,21 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         if (cut != null) {
             const st = try heads_cut.delta(heads, at);
             proj_q = try projections.loadStitchedCut(gpa, driver, store, lp, &heads_cut.delta_parts, &st.ranges, st.n, dims, st.sk);
-        } else proj_q = try projections.loadStitched(gpa, driver, store, lp, &heads_cut.delta_parts, gdn.proj_width, dims);
+        } else {
+            const split_ba = try @import("sys").environment.read(bool, "TF_FLASHNEXT_GDN_SPLIT_BA", true);
+            const qkv_dtype = (try store.tensor(try std.fmt.bufPrint(&buf, "{s}.in_proj_qkv.weight", .{lp}))).dtype;
+            if (split_ba and (qkv_dtype == .bf16 or qkv_dtype == .f8_e4m3)) {
+                proj_q = try projections.loadStitched(gpa, driver, store, lp, &.{ ".in_proj_qkv", ".in_proj_z" }, gdn.conv_dim + gdn.value_dim, dims);
+                var ba = try projections.loadStitched(gpa, driver, store, lp, &.{ ".in_proj_b", ".in_proj_a" }, 2 * gdn.nv, dims);
+                errdefer ba.free();
+                // Pin sk=1 on both halves to match splitK(12352, 2048)==1 (avoid ba flipping to splitK(64, 2048)==4).
+                if (proj_q.native) |nw| proj_q.native = try cuda.qmmf.pinned(nw, 1);
+                if (ba.native) |nw| ba.native = try cuda.qmmf.pinned(nw, 1);
+                proj_ba_q = ba;
+            } else {
+                proj_q = try projections.loadStitched(gpa, driver, store, lp, &heads_cut.delta_parts, gdn.proj_width, dims);
+            }
+        }
         const out_name = try std.fmt.bufPrint(&buf, "{s}.out_proj", .{lp});
         out_q = if (cut) |c| try projections.loadCut(gpa, driver, store, out_name, dims, gdn.value_dim, c, .cols) else try projections.load(gpa, driver, store, out_name, dims, gdn.value_dim);
         const conv = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{lp}));
@@ -474,6 +493,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
         .attn_hc = attn_hc,
         .mlp_hc = mlp_hc,
         .proj = proj_q,
+        .proj_ba = proj_ba_q,
         .out = out_q,
         .router = router_b,
         .linear = linear,

@@ -56,17 +56,37 @@ pub fn canPrefillSideRoute(self: anytype, native: *const mixed.Owned, n: usize, 
     };
 }
 
+/// TF_FLASHNEXT_NVFP4_FUSED_PLAN=0 disables fused topk+EP-plan on single-rank NVFP4 decode M<=16 (default 1).
+pub fn nvfp4FusedPlanOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_NVFP4_FUSED_PLAN", true) catch true;
+}
+
 /// Whether decode MoE can fuse topk + small EP plan (+ optional clear_buf) in 1 launch (eliminates 40 launches/step!).
-/// Cap at M<=16 on low-SM GPUs (GB10) and M<=32 on high-SM GPUs (TP4) so all warps run in 1 single pass without 1-SM concentration.
-pub fn canFusedTopkPlan(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, keep_ids: u64, keep_wts: u64) bool {
-    if (native.tfq5 != null or native.tfq3 != null or native.experts.format != .fp8g) return false;
-    const max_n: usize = if (self.k.fp8.sms >= 96) 48 else 16;
-    if (keep_ids != 0 or keep_wts != 0 or n == 0 or n > max_n or pairs > 1024 or native.experts.count > 256) return false;
-    const is_prompt = if (native.world != 1) (n >= 256 or self.hooks.prompt) else (nvfp4_tile.size(self.k, n) != 16);
-    if (is_prompt) return false;
-    if (native.world != 1 and (native.split_shared or native.rank == 0) and self.s.side == null) return false;
+/// Cap at M<=16 on low-SM GPUs (GB10) and M<=48 on high-SM GPUs (TP4) so all warps run in 1 single pass without 1-SM concentration.
+/// Excluded when `has_add` (self.addAt(layer) != null) because tf_route_topk_plan_ep_clear does not write s.picks.
+pub fn canFusedTopkPlan(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, keep_ids: u64, keep_wts: u64, has_add: bool) bool {
+    if (has_add or native.tfq5 != null or native.tfq3 != null) return false;
+    if (keep_ids != 0 or keep_wts != 0 or n == 0 or pairs > 1024) return false;
     const glue = self.tri.own orelse return false;
-    return glue.route.topk_plan_ep_clear_fn != null;
+    if (glue.route.topk_plan_ep_clear_fn == null) return false;
+    return switch (native.experts.format) {
+        .fp8g => blk: {
+            const max_n: usize = if (self.k.fp8.sms >= 96) 48 else 16;
+            if (n > max_n or native.experts.count > 256) break :blk false;
+            const is_prompt = if (native.world != 1) (n >= 256 or self.hooks.prompt) else (nvfp4_tile.size(self.k, n) != 16);
+            if (is_prompt) break :blk false;
+            if (native.world != 1 and (native.split_shared or native.rank == 0) and self.s.side == null) break :blk false;
+            break :blk true;
+        },
+        .nvfp4 => nvfp4FusedPlanOn() and
+            native.world == 1 and
+            n <= 16 and
+            native.experts.count == 256 and
+            self.s.slots == 9 and
+            !self.hooks.prompt and
+            nvfp4_tile.size(self.k, n) == 16,
+        else => false,
+    };
 }
 
 pub fn runWithFusedTopk(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, side_forked: bool) !void {
@@ -201,7 +221,20 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: 
                 self.pending_f32 = true;
                 return;
             }
-            if (use_ep_fused) try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+            if (fused_topk) {
+                const glue = self.tri.own.?;
+                const did_fused = try glue.route.tryTopkPlanEpClear(self.stream, s.router_l, experts_n + 1, experts_n, s.slots - 1, s.wts, s.slots, n, true, 0, e, pt, plan, 0, 0, 0, 0, 0, 0);
+                if (!did_fused) {
+                    // Never fall through to route/routeEp with stale s.picks when fused topk+plan declines.
+                    try glue.topkMany(self.stream, s.router_l, s.picks, s.wts, n, s.slots);
+                    if (self.k.router.hasEp()) try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                }
+            } else if ((native.world == 1 or use_ep_fused) and self.k.router.hasEp()) {
+                // Keep PDL active on world==1 M>16 NVFP4 decode via routeEp(first=0).
+                try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan);
+            } else {
+                try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+            }
             const items = cuda.grouped.maxItems(pairs, e, pt);
             try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);

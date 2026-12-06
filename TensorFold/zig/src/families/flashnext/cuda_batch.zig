@@ -341,7 +341,23 @@ pub fn Pass(comptime Tri: type) type {
             const g = try self.k.gdnSet(h); // before any launch: the full kernels, or the _h8 twins for a rank's half
             const pw = h.projWidth();
             const cd = h.convDim();
-            _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
+            if (lw.proj_ba) |ba| {
+                // Serial on self.stream with PDL (no s.side.stream, avoiding l.fp8_q / s.native_part races).
+                const qkvz_n = lw.proj.n;
+                if (n == 1) {
+                    _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, 1, 1);
+                    _ = try self.lane(s.mixed, s.xsm, ba, s.proj + qkvz_n * 2, s.dummy, 1, 1);
+                } else {
+                    const qkvz_bytes = std.mem.alignForward(usize, n * qkvz_n * 2, 256);
+                    std.debug.assert(qkvz_bytes + n * ba.n * 2 <= (s.cap + 1) * s.slots * dims * 4);
+                    const ba_tmp = s.y + qkvz_bytes;
+                    _ = try self.lane(s.mixed, s.xsm, lw.proj, s.y, s.dummy, n, 1);
+                    _ = try self.lane(s.mixed, s.xsm, ba, ba_tmp, s.dummy, n, 1);
+                    try ops.gdnPackProj(self.k, self.stream, s.y, ba_tmp, s.proj, n, qkvz_n, ba.n);
+                }
+            } else {
+                _ = try self.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, n, 1);
+            }
             const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
             const cuts = try marks.cuts(self, li, fused);
             if (fused and keep.log != 0) return error.UnexpectedTensor;
@@ -704,6 +720,10 @@ pub fn Pass(comptime Tri: type) type {
 
         /// moeBlock, keeping its input, experts and weights.
         pub fn moeBlockKeep(self: *Self, lw: *const Layer, keep: LayerKeep) !void {
+            return self.moeBlockKeepAt(lw, keep, self.hooks.moe_add != null or self.m.pocket != null);
+        }
+
+        fn moeBlockKeepAt(self: *Self, lw: *const Layer, keep: LayerKeep, has_add: bool) !void {
             const s = self.s;
             const n = self.rows;
             const pairs = n * s.slots;
@@ -733,7 +753,7 @@ pub fn Pass(comptime Tri: type) type {
             const side_forked = if (lw.native_experts) |*native| try moe_native.earlySideFork(self, native, n) else false;
             try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
             if (lw.native_experts) |*native| {
-                if (moe_native.canFusedTopkPlan(self, native, n, pairs, keep.moe_ids, keep.moe_wts)) {
+                if (moe_native.canFusedTopkPlan(self, native, n, pairs, keep.moe_ids, keep.moe_wts, has_add)) {
                     return moe_native.runWithFusedTopk(self, native, n, pairs, plan, side_forked);
                 }
                 if (moe_native.canFusedTopkQuantClear(self, native, n, keep.moe_ids, keep.moe_wts)) {
@@ -970,7 +990,7 @@ pub fn Pass(comptime Tri: type) type {
                 ((self.hooks.streams != 0 or self.hooks.keep_tail) and self.hooks.logits != .all and std.meta.eql(next_keep, HcKeep{}));
             self.defer_moe_ar2 = keep.moe_branch == 0 and self.addAt(layer) == null and !next_fuses and next_wb_all and
                 dims == 2048 and streams == 4 and (if (self.m.collective) |c| c.canAr2HcWb(n) else false);
-            try self.moeBlockKeep(lw, keep);
+            try self.moeBlockKeepAt(lw, keep, self.addAt(layer) != null);
             self.defer_moe_ipc = false;
             self.defer_moe_ar2 = false;
             try self.moeAdds(layer, keep);

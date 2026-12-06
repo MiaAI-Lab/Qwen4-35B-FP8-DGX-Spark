@@ -43,6 +43,29 @@ pub fn copyCols(k: *const Kernels, stream: cuda.Stream, src: u64, src_pitch: usi
     try cuda.launch.launch(k.copy_cols, .{ .grid = .{ .x = @intCast(cdiv(width, 256)), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
 }
 
+/// Pack split DeltaNet qkvz [rows, qkvz_cols] and ba [rows, ba_cols] (16-bit values) into dst [rows, qkvz_cols + ba_cols].
+pub fn gdnPackProj(k: *const Kernels, stream: cuda.Stream, qkvz: u64, ba: u64, dst: u64, rows: usize, qkvz_cols: usize, ba_cols: usize) !void {
+    if (rows == 0) return;
+    if (k.gdn_pack_proj) |f| {
+        if ((qkvz_cols & 7) == 0 and (ba_cols & 7) == 0 and (qkvz & 15) == 0 and (ba & 15) == 0 and (dst & 15) == 0 and rows <= 65535) {
+            const qkvz_v = qkvz_cols / 8;
+            const ba_v = ba_cols / 8;
+            var a: cuda.Args = .{};
+            a.add(qkvz);
+            a.add(ba);
+            a.add(dst);
+            a.add(cint(rows));
+            a.add(cint(qkvz_v));
+            a.add(cint(ba_v));
+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(qkvz_v + ba_v, 256)), .y = @intCast(rows) }, .block = .{ .x = 256 }, .pdl = k.native_lane.pdl }, stream, &a);
+            return;
+        }
+    }
+    const pitch = qkvz_cols + ba_cols;
+    try copyCols(k, stream, qkvz, qkvz_cols, dst, pitch, qkvz_cols, rows);
+    try copyCols(k, stream, ba, ba_cols, dst + qkvz_cols * 2, pitch, ba_cols, rows);
+}
+
 pub fn f32ToBf16(k: *const Kernels, stream: cuda.Stream, src: u64, dst: u64, n: usize) !void {
     if (n == 0) return;
     var a: cuda.Args = .{};

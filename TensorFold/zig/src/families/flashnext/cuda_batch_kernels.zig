@@ -196,6 +196,7 @@ pub const Kernels = struct {
     sum: cuda.Function,
     moe_sum: cuda.Function,
     copy_cols: cuda.Function,
+    gdn_pack_proj: ?cuda.Function = null,
     ep_picks: cuda.Function,
     f32_to_bf16: cuda.Function,
     bf16_to_f32: cuda.Function,
@@ -253,6 +254,7 @@ pub const Kernels = struct {
         k.sms = @intCast(@max(sms, 1));
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
+        k.nvfp4.pdl = cap_major >= 12 and (try @import("sys").environment.read(bool, "TF_FLASHNEXT_NVFP4_PDL", true));
         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
         errdefer k.fp8.unload();
         if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
@@ -260,6 +262,7 @@ pub const Kernels = struct {
         k.sum = try k.batch.function("fn_sum_slices");
         k.moe_sum = try k.batch.function("fn_moe_sum");
         k.copy_cols = try k.batch.function("fn_copy_cols");
+        k.gdn_pack_proj = k.batch.function("fn_gdn_pack_proj") catch null;
         k.ep_picks = try k.batch.function("fn_ep_picks");
         k.f32_to_bf16 = try k.batch.function("fn_f32_to_bf16");
         k.bf16_to_f32 = try k.batch.function("fn_bf16_to_f32");

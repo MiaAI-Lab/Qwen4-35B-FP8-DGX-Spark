@@ -1500,6 +1500,23 @@ extern "C" __global__ void fn_copy_cols(const uint16_t* __restrict__ src, long l
     if (col < width) dst[r * dst_pitch + col] = src[r * src_pitch + col];
 }
 
+// Pack split DeltaNet qkvz [rows, qkvz_v] and ba [rows, ba_v] (uint4 = 8 BF16 elements each)
+// into contiguous rows dst [rows, qkvz_v + ba_v] in one graph-safe PDL launch.
+extern "C" __global__ void fn_gdn_pack_proj(const uint4* __restrict__ qkvz, const uint4* __restrict__ ba,
+                                            uint4* __restrict__ dst, int rows, int qkvz_v, int ba_v) {
+    fn_gdn::gdn_grid_wait();
+    const int total_v = qkvz_v + ba_v;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (r < rows && col < total_v) {
+        const uint4 v = (col < qkvz_v)
+            ? qkvz[static_cast<size_t>(r) * qkvz_v + col]
+            : ba[static_cast<size_t>(r) * ba_v + (col - qkvz_v)];
+        dst[static_cast<size_t>(r) * total_v + col] = v;
+    }
+    fn_gdn::gdn_grid_launch();
+}
+
 // A rank's picks as its experts' ids: first..first+local-1 become 0..local-1, any other id (the shared slot too) local.
 extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __restrict__ out, int n, int first, int local) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
