@@ -130,6 +130,7 @@ pub const Forms = struct {
     in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+    prompt_swiglu: bool = false, // TF_FLASHNEXT_PROMPT_SWIGLU (opt-in zero-spill prefill gate-up)
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
 
     pub fn resolve() Forms {
@@ -140,6 +141,7 @@ pub const Forms = struct {
             .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
             .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+            .prompt_swiglu = @import("cuda_nvfp4_tile.zig").promptSwiglu(),
             .readout_fused = @import("readout_fused.zig").on(),
         };
     }

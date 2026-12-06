@@ -216,7 +216,7 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: 
                     }
                 }
                 const items = cuda.grouped.maxItems(pairs, e, pt);
-                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                try nvfp4_tile.runFor(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, self.hooks.prompt);
                 try self.k.nvfp4.runFactDownWeighted(self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.wts, s.moe_f32, s.slots, items, skip);
                 self.pending_f32 = true;
                 return;
@@ -236,7 +236,7 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: 
                 try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
             }
             const items = cuda.grouped.maxItems(pairs, e, pt);
-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+            try nvfp4_tile.runFor(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, self.hooks.prompt);
             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
         },
         .fp8g => {

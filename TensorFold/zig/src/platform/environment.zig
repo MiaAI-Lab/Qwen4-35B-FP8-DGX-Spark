@@ -311,6 +311,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_SHARED_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 3 G5 load-time NVFP4 decode weights for shared expert gate/up/down with dual .fp8g prefill copy; default 0)" },
     .{ .name = "TF_FLASHNEXT_QSA_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 3 G5 load-time NVFP4 decode weights for QSA qkvo with dual .fp8g prefill copy, keeping index_qk_proj in .fp8g/BF16; default 0)" },
     .{ .name = "TF_FLASHNEXT_HEAD_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 3 G5 load-time NVFP4 lm_head decode weights; default 0)" },
+    .{ .name = "TF_FLASHNEXT_PROMPT_SWIGLU", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 routes prompt-pass NVFP4 expert gate-up to zero-spill tf_nvfp4_prompt_swiglu W4A16 exact e2m1*e4m3 dequant; default 0)" },
     .{ .name = "TF_FLASHNEXT_POOLED_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 quantizes QSA POOLED keys to E4M3 + fp32 scale with W8A8 QMMA scorers when kv8 is on; default 1)" },
     .{ .name = "TF_FLASHNEXT_MOE_DECODE_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables producer-packed per-32 E4M3 SwiGLU decode MoE + W8A8 QMMA down; default 1)" },
     .{ .name = "TF_FLASHNEXT_LOOP_DIR", .scope = .flashnext, .kind = .path, .forms = "directory containing loop_adapter_mlx.safetensors and loop_adapter_mlx.json (unset: off)" },
