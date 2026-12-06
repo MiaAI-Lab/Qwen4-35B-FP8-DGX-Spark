@@ -1,0 +1,1184 @@
+From 96c2eb780b90ca3001d80b9e033532cd35fb132a Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Mon, 7 Dec 2026 02:15:41 +0500
+Subject: [PATCH] perf(flashnext): G1 DFlash2 batch pricing, device-lane taps,
+ and head pruning
+
+---
+ TensorFold/zig/kernels/cuda/flashnext_tap.cuh |  33 +++++
+ TensorFold/zig/src/core/lanes/allocate.zig    | 115 ++++++++++++++++-
+ TensorFold/zig/src/core/lanes/config.zig      |   9 +-
+ TensorFold/zig/src/core/lanes/depth.zig       |  10 +-
+ .../zig/src/core/lanes/depth_constants.zig    |   1 +
+ TensorFold/zig/src/core/lanes/drafted.zig     |   5 +
+ TensorFold/zig/src/core/lanes/drafter.zig     |   3 +
+ TensorFold/zig/src/core/lanes/engine.zig      |   1 +
+ TensorFold/zig/src/core/lanes/row_cost.zig    |  69 ++++++++--
+ .../zig/src/core/lanes/shared_drafts.zig      |   7 +-
+ TensorFold/zig/src/core/lanes/windows.zig     |   9 +-
+ .../families/flashnext/cuda_batch_lanes.zig   |   9 ++
+ .../families/flashnext/cuda_batch_state.zig   |   4 +-
+ .../families/flashnext/cuda_batch_taps.zig    |  28 ++++-
+ .../src/families/flashnext/cuda_dflash.zig    | 118 +++++++++++++++++-
+ .../zig/src/families/flashnext/cuda_glue.zig  |  12 ++
+ .../families/flashnext/cuda_lanes_taps.zig    | 111 +++++++++++++++-
+ .../src/families/flashnext/cuda_launch.zig    |   6 +
+ .../families/flashnext/cuda_window_graph.zig  |  17 ++-
+ .../flashnext/cuda_window_graph_test.zig      |  22 ++++
+ .../src/families/qwen3_5/cuda_draft_frame.zig |  19 ++-
+ .../families/qwen3_5/cuda_draft_graphs.zig    |   4 +-
+ .../families/qwen3_5/cuda_draft_head_test.zig |  14 +++
+ TensorFold/zig/src/platform/environment.zig   |   1 +
+ .../platform/environment_flashnext_test.zig   |   4 +-
+ 25 files changed, 594 insertions(+), 37 deletions(-)
+
+diff --git a/TensorFold/zig/kernels/cuda/flashnext_tap.cuh b/TensorFold/zig/kernels/cuda/flashnext_tap.cuh
+index 5c56f70..a9dcb27 100644
+--- a/TensorFold/zig/kernels/cuda/flashnext_tap.cuh
++++ b/TensorFold/zig/kernels/cuda/flashnext_tap.cuh
+@@ -20,3 +20,36 @@ extern "C" __global__ void fn_tap_rows(const __nv_bfloat16* __restrict__ H, cons
+         dst[c] = __float2bfloat16_rn(v);
+     }
+ }
++
++// Multi-lane drafter tap reading per-lane ring pointers from EXTRA[2*32 + lane] (0 = unbound/skip)
++// and row->lane / pos / rows / row0 from LI (matching cuda_batch_lanes.zig). Grid (total_rows).
++// Calls grid_wait() before reading H so PDL launch behind upmix_norm_decode_body is race-free.
++extern "C" __global__ void fn_tap_rows_lanes(const __nv_bfloat16* __restrict__ H,
++                                             const unsigned long long* __restrict__ EXTRA,
++                                             const int* __restrict__ LI,
++                                             int R, int width, int at, int D, int S, int mode) {
++    const int gr = blockIdx.x;
++    if (gr < 0 || gr >= 256) return;
++    const int lane = LI[4 * 32 + gr];
++    if (lane < 0 || lane >= 32) return;
++    const unsigned long long ring_u = EXTRA[2 * 32 + lane];
++    if (ring_u == 0ull || R <= 0) return;
++    const int lr = gr - LI[3 * 32 + lane];
++    if (lr < 0 || lr >= LI[2 * 32 + lane]) return;
++    const long long p = (long long)LI[32 + lane] + lr;
++    if (p < 0) return;
++    qmm_frag::grid_wait();
++    const __nv_bfloat16* src = H + (size_t)gr * S * D;
++    __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(ring_u) + (size_t)(p % R) * width + at;
++    for (int c = threadIdx.x; c < D; c += blockDim.x) {
++        float v = 0.0f;
++        if (mode >= 2) {
++            v = __bfloat162float(src[(size_t)(mode - 2) * D + c]);
++        } else {
++            for (int s = 0; s < S; ++s) v = __fadd_rn(v, __bfloat162float(src[(size_t)s * D + c]));
++            if (mode == 0) v = __fmul_rn(v, 1.0f / (float)S);
++        }
++        dst[c] = __float2bfloat16_rn(v);
++    }
++    qmm_frag::grid_launch();
++}
+diff --git a/TensorFold/zig/src/core/lanes/allocate.zig b/TensorFold/zig/src/core/lanes/allocate.zig
+index 43a75ac..835c928 100644
+--- a/TensorFold/zig/src/core/lanes/allocate.zig
++++ b/TensorFold/zig/src/core/lanes/allocate.zig
+@@ -9,6 +9,29 @@ pub fn pricedBatched() bool {
+     return v[0] != '0';
+ }
+ 
++/// TF_FLASHNEXT_W2_G1=0 disables Wave 2 G1 affine extrapolation and canonical real-row bucket snapping.
++pub fn w2G1On() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_W2_G1") orelse return true;
++    return v[0] != '0';
++}
++
++/// Regime index separated strictly at kernel-switch thresholds 33, 64, and 128 (never straddled when snapping).
++pub fn snapRegime(rows: u64) usize {
++    if (rows < 33) return 0;
++    if (rows < 64) return 1;
++    if (rows < 128) return 2;
++    return 3;
++}
++
++/// Canonical real-row bucket totals within each regime (zero dummy pad rows).
++pub fn isCanonicalBucket(rows: u64, base_rows: u64, live: u64) bool {
++    if (rows == base_rows) return true;
++    if (rows < 33) return (rows % 8 == 0) or (live <= 4 and rows <= 16 and rows % 4 == 0);
++    if (rows < 64) return rows == 36 or rows == 40 or rows == 48 or rows == 56 or rows == 63;
++    if (rows < 128) return rows == 64 or rows == 72 or rows == 80 or rows == 96 or rows == 112 or rows == 120 or rows == 127;
++    return rows == 128;
++}
++
+ pub const Cost = struct { width: u32, ms: f64 };
+ 
+ /// Draft prefixes per stream with the most expected tokens a ms; fixed rows always run. Caller frees.
+@@ -27,6 +50,7 @@ pub const HeadCost = struct {
+     free_first: bool = false,
+     row_ms: f64 = 0.0, // what each row past a stream's first costs past the table on this machine (below it: less)
+     least_rows: u64 = 0, // a measuring round reaches this many rows, the likeliest nodes first, whatever they cost
++    snap_buckets: bool = false, // snap shared total rows to canonical real-row buckets inside the same threshold regime
+ };
+ 
+ /// allocate, each stream's drafts past its first costing one more head step.
+@@ -43,6 +67,7 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
+     @memset(best_counts, 0);
+     var rows: u64 = 0;
+     for (fixed) |f| rows += f;
++    const base_rows = rows;
+     var expected: f64 = @floatFromInt(rows);
+     var drafts: u64 = 0;
+     var deepest: u32 = 0;
+@@ -51,7 +76,17 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
+     var live: u64 = 0;
+     for (fixed) |f| live += @intFromBool(f > 0);
+     const least = @min(head.least_rows, max_rows);
++    const do_snap = head.snap_buckets and least == 0 and live >= 2 and probs.len > 0 and w2G1On();
++    const snap_store: []u32 = if (do_snap) try gpa.alloc(u32, 4 * probs.len) else &.{};
++    defer if (do_snap) gpa.free(snap_store);
++    var snap_best: [4]f64 = @splat(-std.math.inf(f64));
++    var best_rows: u64 = rows;
+     var best = if (rows >= least) rate(costs, timed, rows, expected, (head.plain_ms orelse overhead_ms) + rowTerm(costs, timed, head, rows, live)) else -std.math.inf(f64);
++    if (do_snap) {
++        const reg0 = snapRegime(rows);
++        snap_best[reg0] = best;
++        @memset(snap_store[reg0 * probs.len ..][0..probs.len], 0);
++    }
+     while (rows < max_rows) {
+         // the likeliest next node, ties to the lowest stream (Python's heapq of (-p, stream))
+         var pick: ?usize = null;
+@@ -79,11 +114,26 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
+         const now = rate(costs, timed, rows, expected, overhead_ms + block_ms + head.step_ms * steps + head.extra_step_ms * extra_steps + rowTerm(costs, timed, head, rows, live));
+         if (now > best or (!timed and head.step_ms == 0)) {
+             best = now;
++            best_rows = rows;
+             @memcpy(best_counts, counts);
+         }
++        if (do_snap and isCanonicalBucket(rows, base_rows, live)) {
++            const reg = snapRegime(rows);
++            if (now > snap_best[reg] or (!timed and head.step_ms == 0)) {
++                snap_best[reg] = now;
++                @memcpy(snap_store[reg * probs.len ..][0..probs.len], counts);
++            }
++        }
+     }
+     // a measuring round whose width is out of reach takes every node on offer
+-    if (best == -std.math.inf(f64)) @memcpy(best_counts, counts);
++    if (best == -std.math.inf(f64)) {
++        @memcpy(best_counts, counts);
++    } else if (do_snap and best_rows != base_rows and best > 0) {
++        const reg = snapRegime(best_rows);
++        if (snap_best[reg] > -std.math.inf(f64) and snap_best[reg] >= best * 0.90) {
++            @memcpy(best_counts, snap_store[reg * probs.len ..][0..probs.len]);
++        }
++    }
+     return best_counts;
+ }
+ 
+@@ -116,6 +166,16 @@ pub fn chainProbabilities(gpa: Allocator, rates: []const f64, count: usize) ![]f
+ 
+ /// Costs for 1..rows: timed widths as measured, interpolated between them, the widest's ms a row past it.
+ pub fn extendCosts(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
++    return extendCostsMode(gpa, costs, rows, false);
++}
++
++/// Like `extendCosts`, but extends past the widest measured width using monotone non-decreasing affine
++/// continuation from the last marginal slope (never through the origin).
++pub fn extendCostsAffine(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
++    return extendCostsMode(gpa, costs, rows, w2G1On());
++}
++
++fn extendCostsMode(gpa: Allocator, costs: []const Cost, rows: u32, affine: bool) !Table {
+     var out: Table = .{};
+     if (costs.len == 0) return out;
+     const measured = try gpa.dupe(Cost, costs);
+@@ -132,7 +192,23 @@ pub fn extendCosts(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
+         if (find(measured, total)) |ms| {
+             value = ms;
+         } else if (total > widest.width) {
+-            value = widest.ms * @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(widest.width));
++            var prev: ?Cost = null;
++            var idx: usize = measured.len;
++            while (idx > 0) {
++                idx -= 1;
++                if (measured[idx].width < widest.width) {
++                    prev = measured[idx];
++                    break;
++                }
++            }
++            if (affine and prev != null) {
++                const p = prev.?;
++                const span: f64 = @floatFromInt(widest.width - p.width);
++                const slope = @max(0.0, (widest.ms - p.ms) / span);
++                value = widest.ms + slope * @as(f64, @floatFromInt(total - widest.width));
++            } else {
++                value = widest.ms * @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(widest.width));
++            }
+         } else {
+             var above: Cost = undefined;
+             for (measured) |c| {
+@@ -260,3 +336,38 @@ test "extendCosts interpolates and extrapolates" {
+     try std.testing.expectEqual(@as(?f64, 6.0), t.get(3));
+     try std.testing.expectEqual(@as(?f64, 12.0), t.get(6));
+ }
++
++test "extendCostsAffine uses monotone affine continuation past widest width (never through origin)" {
++    const gpa = std.testing.allocator;
++    var t = try extendCostsAffine(gpa, &.{ .{ .width = 1, .ms = 16.0 }, .{ .width = 16, .ms = 31.0 } }, 128);
++    defer t.deinit(gpa);
++    // Marginal slope is (31 - 16) / 15 = 1.0 ms/row (not 31/16 = 1.9375 through origin).
++    try std.testing.expectApproxEqAbs(@as(f64, 47.0), t.get(32).?, 1e-9);
++    try std.testing.expectApproxEqAbs(@as(f64, 143.0), t.get(128).?, 1e-9);
++    var dec = try extendCostsAffine(gpa, &.{ .{ .width = 8, .ms = 25.0 }, .{ .width = 16, .ms = 20.0 } }, 24);
++    defer dec.deinit(gpa);
++    // Negative marginal slope clamps to 0 (non-decreasing).
++    try std.testing.expectApproxEqAbs(@as(f64, 20.0), dec.get(24).?, 1e-9);
++}
++
++test "allocateDrafts snap_buckets snaps to real-row buckets without straddling 33, 64, or 128" {
++    const gpa = std.testing.allocator;
++    var costs = try extendCosts(gpa, &.{ .{ .width = 1, .ms = 20.0 }, .{ .width = 64, .ms = 60.0 }, .{ .width = 128, .ms = 100.0 } }, 128);
++    defer costs.deinit(gpa);
++    const chain = [_]f64{ 0.9, 0.85, 0.8, 0.6, 0.2, 0.05, 0.01 };
++    const fixed: [16]u32 = @splat(1);
++    const probs: [16][]const f64 = @splat(&chain);
++    const raw = try allocateDrafts(gpa, &fixed, &probs, &costs, 2.0, 128, .{});
++    defer gpa.free(raw);
++    const snapped = try allocateDrafts(gpa, &fixed, &probs, &costs, 2.0, 128, .{ .snap_buckets = true });
++    defer gpa.free(snapped);
++    var raw_total: u64 = 16;
++    var snap_total: u64 = 16;
++    for (raw) |c| raw_total += c;
++    for (snapped, probs) |c, p| {
++        try std.testing.expect(c <= p.len); // strictly real offered rows, zero dummy padding
++        snap_total += c;
++    }
++    try std.testing.expectEqual(snapRegime(raw_total), snapRegime(snap_total));
++    try std.testing.expect(isCanonicalBucket(snap_total, 16, 16));
++}
+diff --git a/TensorFold/zig/src/core/lanes/config.zig b/TensorFold/zig/src/core/lanes/config.zig
+index bd5f342..d15da65 100644
+--- a/TensorFold/zig/src/core/lanes/config.zig
++++ b/TensorFold/zig/src/core/lanes/config.zig
+@@ -53,6 +53,7 @@ pub const Model = struct {
+     batch_rows: u32 = 0, // a shared forward's rows at most (0: 32)
+     max_streams: u32 = 0, // a shared forward's streams at most (0: 32)
+     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
++    snap_shared_rows: bool = false, // snap shared verify totals to canonical real-row buckets (never dummy padded)
+     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
+     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
+     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
+@@ -91,6 +92,7 @@ pub const Config = struct {
+     draft_confidence: ?f64 = null,
+     family_streams: bool,
+     batch_rows: u32,
++    snap_shared_rows: bool = false,
+     batch_streams: u32,
+     node_probabilities: bool,
+     granted_depth: bool = false, // Model.granted_depth
+@@ -182,6 +184,7 @@ pub const Config = struct {
+             .draft_confidence = m.draft_confidence,
+             .family_streams = streams,
+             .batch_rows = batch_rows,
++            .snap_shared_rows = m.snap_shared_rows,
+             .batch_streams = if (streams) (if (m.max_streams != 0) m.max_streams else 32) else 1,
+             .node_probabilities = m.draft_probabilities or m.draft_confidence != null,
+             .granted_depth = m.granted_depth and m.draft_probabilities,
+@@ -194,11 +197,15 @@ pub const Config = struct {
+             .replay_runs = m.replay_runs,
+             .depth_prior = depth_prior,
+             .family_costs = family_costs,
+-            .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
++            .shared_costs = if (m.shared_costs.len > 0 or m.snap_shared_rows)
++                try alloc.extendCostsAffine(gpa, timed.items, batch_rows)
++            else
++                try alloc.extendCosts(gpa, timed.items, batch_rows),
+             .lane_costs = try alloc.extendCosts(gpa, m.lane_costs, 64),
+             .mtp_step_ms = m.mtp_step_ms,
+             .k = .{
+                 .fixed_draft_block = m.fixed_draft_block,
++                .snap_shared_rows = m.snap_shared_rows,
+                 .shared_step_ms = m.shared_step_ms,
+                 .depth_rate = if (m.depth_rate > 0) m.depth_rate else (Constants{}).depth_rate,
+                 .learn_rows = m.learn_row_costs,
+diff --git a/TensorFold/zig/src/core/lanes/depth.zig b/TensorFold/zig/src/core/lanes/depth.zig
+index 019ee0d..4696a13 100644
+--- a/TensorFold/zig/src/core/lanes/depth.zig
++++ b/TensorFold/zig/src/core/lanes/depth.zig
+@@ -394,13 +394,15 @@ pub const Rule = struct {
+         const ones = try r.gpa.alloc(u32, streams);
+         defer r.gpa.free(ones);
+         @memset(ones, 1);
+-        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = r.row_cost.leastRows(whos.len, sampled) };
++        const most_w = @max(whos.len, r.batch_rows);
++        const most_s = @max(streams, r.batch_rows);
++        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = r.row_cost.leastRowsBounded(whos.len, sampled, most_w), .snap_buckets = r.k.snap_shared_rows };
+         const all_counts = if (paired) |p|
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRows(streams, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRows(streams, sampled) })
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRows(streams, sampled, most_s), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRowsBounded(streams, sampled, most_s), .snap_buckets = r.k.snap_shared_rows })
+         else if (r.draft_step_ms != 0)
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = head.least_rows })
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, most_w), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = head.least_rows, .snap_buckets = r.k.snap_shared_rows })
+         else
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), head);
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, most_w), head);
+         defer r.gpa.free(all_counts);
+         const counts = all_counts[0..whos.len];
+         if (streams == whos.len) r.probeShared(whos, most, counts);
+diff --git a/TensorFold/zig/src/core/lanes/depth_constants.zig b/TensorFold/zig/src/core/lanes/depth_constants.zig
+index 45cd577..416ffb0 100644
+--- a/TensorFold/zig/src/core/lanes/depth_constants.zig
++++ b/TensorFold/zig/src/core/lanes/depth_constants.zig
+@@ -1,6 +1,7 @@
+ //! Depth policy and shared draft prices supplied by a model.
+ pub const Constants = struct {
+     fixed_draft_block: bool = false, // draft work is fixed across positive depths
++    snap_shared_rows: bool = false, // snap shared verify totals to canonical real-row buckets
+     shared_step_ms: ?f64 = null, // a shared round's head step, when it differs from the lone price
+ 
+     depth_rate: f64 = 0.15, // weight of the newest round in a depth's acceptance
+diff --git a/TensorFold/zig/src/core/lanes/drafted.zig b/TensorFold/zig/src/core/lanes/drafted.zig
+index fafc4a2..6f00405 100644
+--- a/TensorFold/zig/src/core/lanes/drafted.zig
++++ b/TensorFold/zig/src/core/lanes/drafted.zig
+@@ -128,6 +128,11 @@ pub const Drafted = struct {
+             !m.draft_probabilities and m.draft_confidence == null;
+         if (d.copy_match > 0) m.copy_match = d.copy_match;
+         if (d.window_costs.len > 0) m.window_costs = d.window_costs;
++        if (d.shared_costs.len > 0) {
++            m.shared_costs = d.shared_costs;
++            m.window_costs_lone = d.window_costs_lone;
++        }
++        if (d.snap_shared_rows) m.snap_shared_rows = true;
+         if (d.lane_costs.len > 0) m.lane_costs = d.lane_costs;
+         return m;
+     }
+diff --git a/TensorFold/zig/src/core/lanes/drafter.zig b/TensorFold/zig/src/core/lanes/drafter.zig
+index fa39b78..1c99429 100644
+--- a/TensorFold/zig/src/core/lanes/drafter.zig
++++ b/TensorFold/zig/src/core/lanes/drafter.zig
+@@ -19,6 +19,9 @@ pub const Facts = struct {
+     stream_bytes: usize = 0, // device bytes each opened stream holds (its caches), for memory admission
+     trees: bool = false, // hold() takes a tree of lanes (Hold.lanes), each lane its parent's rank-r token
+     window_costs: []const Cost = &.{}, // the target's window ms by rows (timed at load), for the depth rule
++    window_costs_lone: bool = false, // window_costs price lone streams only; shared forwards use shared_costs
++    shared_costs: []const Cost = &.{}, // multi-lane shared forward ms by total rows (timed at load)
++    snap_shared_rows: bool = false, // snap shared verify totals to canonical real-row buckets (zero dummy pad rows)
+     lane_costs: []const Cost = &.{}, // the same for the lane planner (Model.lane_costs)
+     copy_match: i64 = 0, // matching tokens a copy needs beside this drafter's proposals (0: the target's copy_match)
+     tree_nodes: u32 = 0, // hold() without lanes grows its own tree of up to `depth` nodes, at most this many (tree, chances)
+diff --git a/TensorFold/zig/src/core/lanes/engine.zig b/TensorFold/zig/src/core/lanes/engine.zig
+index 7fffa35..a6b6909 100644
+--- a/TensorFold/zig/src/core/lanes/engine.zig
++++ b/TensorFold/zig/src/core/lanes/engine.zig
+@@ -79,6 +79,7 @@ pub const Engine = struct {
+                 .plain_streams = cfg.plain_streams,
+                 .batch_rows = cfg.batch_rows,
+                 .batched_heads = cfg.draft_streams,
++                .row_cost = .{ .fixed_block = cfg.k.fixed_draft_block },
+             },
+         };
+     }
+diff --git a/TensorFold/zig/src/core/lanes/row_cost.zig b/TensorFold/zig/src/core/lanes/row_cost.zig
+index 77e1a6b..59d821d 100644
+--- a/TensorFold/zig/src/core/lanes/row_cost.zig
++++ b/TensorFold/zig/src/core/lanes/row_cost.zig
+@@ -2,7 +2,7 @@
+ const std = @import("std");
+ const Allocator = std.mem.Allocator;
+ 
+-const most_rows = 64;
++const most_rows = 128;
+ const rate = 0.1; // weight of the newest round at a width
+ const enough = 4; // rounds at a width before it counts
+ const heaviest = 16; // a width's rounds past this weigh no more in the fit
+@@ -91,16 +91,28 @@ const Fit = struct {
+         w.ms[at] += weight * (ms - w.ms[at]);
+     }
+ 
+-    /// While a stream count has no fit and has not measured every width of `spread`: the rows this round may take.
+-    fn cap(f: *const Fit, streams: usize) ?u64 {
++    /// While a stream count has no fit and has not measured every reachable width of `spread`: the rows this round may take.
++    fn cap(f: *const Fit, streams: usize, max_width: u64, fixed_block: bool) ?u64 {
++        const limit = @min(@as(u64, most_rows), max_width);
++        const deltas: [3]u64 = if (fixed_block and @import("allocate.zig").w2G1On()) .{ 0, streams, 2 * streams } else spread;
++        var opts: [3]u64 = undefined;
++        var n_opts: usize = 0;
++        for (deltas) |past| {
++            const candidate = @as(u64, streams) + past;
++            if (candidate <= limit) {
++                opts[n_opts] = candidate;
++                n_opts += 1;
++            }
++        }
++        if (n_opts < 2) return null; // fewer than 2 reachable probe widths: finish learning instead of stalling
+         const w = for (f.widths.items) |*x| {
+             if (x.streams == streams) break x;
+-        } else return streams; // nothing measured here yet: start from the plain width
++        } else return opts[0]; // nothing measured here yet: start from the plain width
+         if (w.slope(f.clock) != null) return null;
+         var measured = true;
+-        for (spread) |past| measured = measured and streams + past <= most_rows and w.counted(streams + past, f.clock);
+-        if (measured) return null; // every width counted and still no fit: the table fits
+-        return streams + spread[@intCast((f.clock / enough) % spread.len)];
++        for (opts[0..n_opts]) |cand| measured = measured and w.counted(@intCast(cand), f.clock);
++        if (measured) return null; // every reachable width counted and still no fit: the table fits
++        return opts[@intCast((f.clock / enough) % n_opts)];
+     }
+ 
+     /// The fit at the nearest stream count that has one.
+@@ -122,6 +134,7 @@ const Fit = struct {
+ pub const RowCost = struct {
+     all: Fit = .{},
+     greedy: Fit = .{}, // rounds without a sampled stream: a sampled row costs more, as the overhead keeps apart
++    fixed_block: bool = false, // fixed-block drafters probe wider spreads {0, streams, 2*streams}
+ 
+     pub fn deinit(c: *RowCost, gpa: Allocator) void {
+         c.all.widths.deinit(gpa);
+@@ -138,14 +151,19 @@ pub const RowCost = struct {
+     /// The most rows a shared round may take: `most`, or a width to measure while learning (no fit forms at one width).
+     pub fn capRows(c: *const RowCost, streams: usize, sampled: bool, most: u64) u64 {
+         if (streams < 2 or c.all.clock == 0) return most;
+-        const width = (if (sampled) c.all else c.greedy).cap(streams) orelse return most;
++        const width = (if (sampled) c.all else c.greedy).cap(streams, most, c.fixed_block) orelse return most;
+         return @min(width, most);
+     }
+ 
+     /// While learning, the width capRows measures, reached whatever it costs (0 once a fit or the table holds).
+     pub fn leastRows(c: *const RowCost, streams: usize, sampled: bool) u64 {
++        return c.leastRowsBounded(streams, sampled, most_rows);
++    }
++
++    /// Bounded variant skipping unreachable probe widths above `most`.
++    pub fn leastRowsBounded(c: *const RowCost, streams: usize, sampled: bool, most: u64) u64 {
+         if (streams < 2 or c.all.clock == 0) return 0;
+-        return (if (sampled) c.all else c.greedy).cap(streams) orelse 0;
++        return (if (sampled) c.all else c.greedy).cap(streams, most, c.fixed_block) orelse 0;
+     }
+ 
+     /// The ms each row costs past the table (below it when rows cost less); nothing while no fit clears its noise.
+@@ -448,3 +466,36 @@ test "row cost: while learning, a round reaches the width it measures; nothing i
+     try t.expectApproxEqAbs(@as(f64, -1.5), c.extraMs(4, false), 1e-9);
+     try t.expectEqual(@as(u64, 0), c.leastRows(4, false));
+ }
++
++test "row cost: fixed_block probes {0, streams, 2*streams} up to 128 and skips unreachable widths" {
++    var c: RowCost = .{ .fixed_block = true };
++    defer c.deinit(t.allocator);
++    try c.observe(t.allocator, 16, 16, 10, false);
++    var seen_16 = false;
++    var seen_32 = false;
++    var seen_48 = false;
++    for (0..32) |_| {
++        const w = c.capRows(16, false, 128);
++        if (w == 16) seen_16 = true;
++        if (w == 32) seen_32 = true;
++        if (w == 48) seen_48 = true;
++        try c.observe(t.allocator, 16, w, 10, false);
++    }
++    try t.expect(seen_16 and seen_32 and seen_48);
++    try t.expectEqual(@as(u64, 128), c.capRows(16, false, 128));
++    // Observe wide rows > 64 up to 128 cleanly (separate fit so collinear slope is not diluted by flat 16..48 probes).
++    var wide: RowCost = .{ .fixed_block = true };
++    defer wide.deinit(t.allocator);
++    for ([_]u64{ 64, 96, 128 }) |r| try feed(&wide, 16, r, 2.0 * @as(f64, @floatFromInt(r)), 8);
++    try t.expectApproxEqAbs(@as(f64, 2.0), wide.extraMs(16, false), 1e-9);
++    // Unreachable 2*streams = 192 skipped when streams = 64, max = 128; completes without stalling.
++    var narrow: RowCost = .{ .fixed_block = true };
++    defer narrow.deinit(t.allocator);
++    try narrow.observe(t.allocator, 64, 64, 5, false);
++    for (0..24) |_| {
++        const w = narrow.capRows(64, false, 128);
++        try t.expect(w == 64 or w == 128);
++        try narrow.observe(t.allocator, 64, w, 5, false);
++    }
++    try t.expectEqual(@as(u64, 0), narrow.leastRowsBounded(64, false, 128));
++}
+diff --git a/TensorFold/zig/src/core/lanes/shared_drafts.zig b/TensorFold/zig/src/core/lanes/shared_drafts.zig
+index 2582513..e974527 100644
+--- a/TensorFold/zig/src/core/lanes/shared_drafts.zig
++++ b/TensorFold/zig/src/core/lanes/shared_drafts.zig
+@@ -58,11 +58,14 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+         @memset(out, 0);
+         return;
+     }
++    const most_rows = @max(live, e.cfg.batch_rows);
++    const cap_rows = e.rule.row_cost.capRows(live, sampled, most_rows);
++    const least_rows = e.rule.row_cost.leastRowsBounded(live, sampled, most_rows);
+     const paired = e.rule.sharedPrice(live, sampled);
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
++        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, cap_rows, .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = least_rows, .snap_buckets = e.cfg.snap_shared_rows })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMs(live, sampled), .least_rows = e.rule.row_cost.leastRows(live, sampled) });
++        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), cap_rows, .{ .row_ms = e.rule.row_cost.extraMs(live, sampled), .least_rows = least_rows, .snap_buckets = e.cfg.snap_shared_rows });
+     for (heads, out) |i, *budget| {
+         budget.* = if (neural[i]) counts[i] else 0;
+     }
+diff --git a/TensorFold/zig/src/core/lanes/windows.zig b/TensorFold/zig/src/core/lanes/windows.zig
+index f0d2322..f755132 100644
+--- a/TensorFold/zig/src/core/lanes/windows.zig
++++ b/TensorFold/zig/src/core/lanes/windows.zig
+@@ -312,11 +312,14 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+     const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
+     const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+-    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
++    const most_rows = @max(plans.len, e.cfg.batch_rows);
++    const sampled = anySampled(plans);
++    const snap = e.cfg.snap_shared_rows and !explicit and !live and plans.len >= 2;
++    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, sampled);
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
++        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, sampled, most_rows), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRowsBounded(plans.len, sampled, most_rows), .snap_buckets = snap })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) most_rows else e.rule.row_cost.capRows(plans.len, sampled, most_rows), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, sampled), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRowsBounded(plans.len, sampled, most_rows), .snap_buckets = snap });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch_lanes.zig b/TensorFold/zig/src/families/flashnext/cuda_batch_lanes.zig
+index 0eb0a0e..ed23f62 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch_lanes.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch_lanes.zig
+@@ -90,6 +90,12 @@ pub fn putExtra(tab: []u8, i: usize, tail_ptr: u64, streams_ptr: u64) void {
+     extra[lanes_n + i] = streams_ptr;
+ }
+ 
++/// Lane `i`'s drafter tap ring device pointer (0 = unbound / no ring, skipped in fn_tap_rows_lanes).
++pub fn putTapRing(tab: []u8, i: usize, tap_ring_ptr: u64) void {
++    const extra: []u64 = @alignCast(std.mem.bytesAsSlice(u64, tab[state.lanes_extra_off..state.lanes_ptrs_off]));
++    extra[2 * lanes_n + i] = tap_ring_ptr;
++}
++
+ /// Canonical max-rows bucket so variable per-lane `l.rows` tuples reuse the exact same CUDA graph grids!
+ pub fn widestBucket(max_rows: usize) usize {
+     if (max_rows <= 1) return 1;
+@@ -120,12 +126,15 @@ pub fn stageAttn(pass: anytype) !void {
+     const used_bytes = state.lanes_ptrs_off + max_slots * state.lanes_slot_bytes;
+     const tab = pass.s.hostLanes()[0..used_bytes];
+     @memset(tab, 0);
++    const taps = @import("cuda_batch_taps.zig");
++    const taps_on = taps.on();
+     var row0: usize = 0;
+     for (pass.lanes, 0..) |l, i| {
+         for (0..l.seq.kc.len) |ai| putCaches(tab, ai, i, l.seq.kc[ai].ptr, l.seq.vc[ai].ptr, l.seq.ikc[ai].ptr, l.seq.pooled[ai].ptr);
+         putLane(tab, i, row0, l.pos, l.rows);
+         putPg(tab, i, l.seq.pg);
+         putExtra(tab, i, l.seq.tail.ptr, l.streams);
++        putTapRing(tab, i, if (taps_on) (taps.ringOf(l.seq.gen) orelse 0) else 0);
+         row0 += l.rows;
+     }
+     try pass.upload(pass.s.lanes_tab, tab);
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch_state.zig b/TensorFold/zig/src/families/flashnext/cuda_batch_state.zig
+index d35c753..40c0579 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -58,9 +58,9 @@ pub fn qidsRows(cap: usize) usize {
+ pub const attn_lanes: usize = 32;
+ pub const lanes_pg: usize = attn_lanes * 2 * 8;
+ pub const lanes_ints_off: usize = lanes_pg;
+-/// Extra per-lane pointers after ints: [attn_lanes]tail_ptr, [attn_lanes]streams_ptr (for device-table PLE & stream scatter).
++/// Extra per-lane pointers after ints: [attn_lanes]tail_ptr, [attn_lanes]streams_ptr, [attn_lanes]tap_ring_ptr.
+ pub const lanes_extra_off: usize = std.mem.alignForward(usize, lanes_ints_off + (4 * attn_lanes + att_rows + attn_lanes) * 4, 8);
+-pub const lanes_ptrs_off: usize = lanes_extra_off + 2 * attn_lanes * 8;
++pub const lanes_ptrs_off: usize = lanes_extra_off + 3 * attn_lanes * 8;
+ pub const lanes_slot_bytes: usize = attn_lanes * 4 * 8;
+ pub const lanes_ptrs: usize = loop.max_attn_slots * lanes_slot_bytes;
+ pub const lanes_bytes: usize = lanes_ptrs_off + lanes_ptrs;
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch_taps.zig b/TensorFold/zig/src/families/flashnext/cuda_batch_taps.zig
+index 6585b2f..97b11cc 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch_taps.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch_taps.zig
+@@ -29,9 +29,15 @@ pub fn on() bool {
+     return plan.n > 0;
+ }
+ 
++/// TF_FLASHNEXT_W2_G1=0 disables Wave 2 G1 device-lane taps, shared pricing, row snapping, and block=8 head pruning.
++pub fn w2G1On() bool {
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_W2_G1", true) catch true;
++}
++
+ /// The ring of the sequence numbered `gen` (never 0: the draft head's own views carry it).
+ pub fn bind(gen: u64, ptr: u64) !void {
+     if (gen == 0 or held == rings.len) return error.TooManyTapRings;
++    for (rings[0..held]) |r| if (r.gen == gen) return error.DuplicateTapRing;
+     rings[held] = .{ .gen = gen, .ptr = ptr };
+     held += 1;
+ }
+@@ -44,7 +50,7 @@ pub fn unbind(gen: u64) void {
+     };
+ }
+ 
+-fn ringOf(gen: u64) ?u64 {
++pub fn ringOf(gen: u64) ?u64 {
+     for (rings[0..held]) |r| if (r.gen == gen) return r.ptr;
+     return null;
+ }
+@@ -62,6 +68,25 @@ pub fn capture(pass: anytype, layer: usize, n: usize) !void {
+     const row = ss * wt.dims * 2;
+     const width = plan.n * wt.dims;
+     if (pass.lanes.len > 0) {
++        // Always launch device-table tap when lanes_attn is active (even if some lanes have ring == 0) so
++        // SharedKey graph topology stays uniform across mixed tapped/untapped batches.
++        if (comptime @hasDecl(@TypeOf(pass.tri), "tapRowsLanes")) {
++            if (w2G1On() and pass.lanes_attn) {
++                try pass.tri.tapRowsLanes(
++                    src,
++                    s.lanes_tab + parts.lanes_extra_off,
++                    s.lanes_tab + parts.lanes_ints_off,
++                    plan.ring_rows,
++                    width,
++                    slot * wt.dims,
++                    n,
++                    wt.dims,
++                    ss,
++                    mode,
++                );
++                return;
++            }
++        }
+         var row0: usize = 0;
+         for (pass.lanes, 0..) |l, i| {
+             if (ringOf(l.seq.gen)) |ring| try pass.tri.tapRows(src + row0 * row, s.pos + i * 16, ring, plan.ring_rows, width, slot * wt.dims, l.rows, wt.dims, ss, mode);
+@@ -85,5 +110,6 @@ test "a ring is found by its sequence's number until it is unbound, and number 0
+     try std.testing.expectEqual(@as(?u64, null), ringOf(7));
+     try std.testing.expectEqual(@as(?u64, 0x2000), ringOf(9));
+     try std.testing.expectError(error.TooManyTapRings, bind(0, 0x3000));
++    try std.testing.expectError(error.DuplicateTapRing, bind(9, 0x4000));
+     unbind(9);
+ }
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_dflash.zig b/TensorFold/zig/src/families/flashnext/cuda_dflash.zig
+index e2b9ead..05680a8 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_dflash.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_dflash.zig
+@@ -99,6 +99,9 @@ const Held = struct {
+     host: *Host,
+     draft: *Draft,
+     stats: Stats = .{},
++    shared_costs: [128]lanes.config.Cost = undefined,
++    n_shared_costs: usize = 0,
++    snap_shared_rows: bool = false,
+     table: lanes.drafter.Drafter.VTable = undefined,
+     inner: lanes.drafter.Drafter = undefined,
+ 
+@@ -109,7 +112,14 @@ const Held = struct {
+         return of(p).inner.taps();
+     }
+     fn facts(p: *anyopaque) lanes.drafter.Facts {
+-        return of(p).inner.facts();
++        const h = of(p);
++        var f = h.inner.facts();
++        if (h.n_shared_costs > 0) {
++            f.shared_costs = h.shared_costs[0..h.n_shared_costs];
++            f.window_costs_lone = true;
++        }
++        if (h.snap_shared_rows) f.snap_shared_rows = true;
++        return f;
+     }
+     fn openStream(p: *anyopaque, s: *lanes.Stream) anyerror!void {
+         return of(p).inner.open(s);
+@@ -208,12 +218,118 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream:
+ }
+ 
+ /// The target's window ms for the depth rule: `one` for a row and `row` for each more, up to two blocks of rows.
++/// Lone-lane curve (1..16) is preserved untouched so 1x grants remain identical.
+ pub fn setCosts(p: *anyopaque, one: f64, row: f64) void {
+     const h: *Held = @ptrCast(@alignCast(p));
+     for (1..2 * h.draft.c.block + 1) |rows| h.draft.setCost(@intCast(rows), one + row * @as(f64, @floatFromInt(rows - 1)));
+     std.log.info("flashnext: a window of one row takes {d:.1} ms, {d:.2} ms a row more", .{ one, row });
+ }
+ 
++/// Builds a finite, monotone non-decreasing 1..max_width shared cost table from measured points using
++/// linear interpolation between probes and affine marginal-slope continuation past the widest probe (never through-origin).
++pub fn buildSharedCosts(measured_in: []const lanes.config.Cost, max_width: usize, out: *[128]lanes.config.Cost) usize {
++    const limit = @min(max_width, out.len);
++    if (limit == 0) return 0;
++    var pts: [32]lanes.config.Cost = undefined;
++    var n_pts: usize = 0;
++    for (measured_in) |c| {
++        if (c.width < 1 or c.width > limit) continue;
++        if (!std.math.isFinite(c.ms) or c.ms <= 0) continue;
++        var updated = false;
++        for (pts[0..n_pts]) |*p| {
++            if (p.width == c.width) {
++                p.ms = c.ms;
++                updated = true;
++                break;
++            }
++        }
++        if (!updated and n_pts < pts.len) {
++            pts[n_pts] = c;
++            n_pts += 1;
++        }
++    }
++    if (n_pts == 0) return 0;
++    std.mem.sort(lanes.config.Cost, pts[0..n_pts], {}, struct {
++        fn less(_: void, a: lanes.config.Cost, b: lanes.config.Cost) bool {
++            return a.width < b.width;
++        }
++    }.less);
++    // Enforce monotone non-decreasing measured anchors so slopes and interpolated values are non-decreasing.
++    for (1..n_pts) |i| {
++        if (pts[i].ms < pts[i - 1].ms) pts[i].ms = pts[i - 1].ms;
++    }
++    const widest = pts[n_pts - 1];
++    const tail_slope: f64 = if (n_pts >= 2) blk: {
++        const prev = pts[n_pts - 2];
++        const span: f64 = @floatFromInt(widest.width - prev.width);
++        break :blk if (span > 0) @max(0.0, (widest.ms - prev.ms) / span) else 0.0;
++    } else 0.0;
++    var prev_val: f64 = 0.0;
++    for (0..limit) |i| {
++        const w: u32 = @intCast(i + 1);
++        var val: f64 = undefined;
++        if (w <= pts[0].width) {
++            val = pts[0].ms;
++        } else if (w >= widest.width) {
++            val = widest.ms + tail_slope * @as(f64, @floatFromInt(w - widest.width));
++        } else {
++            var hi_idx: usize = 1;
++            while (hi_idx < n_pts and pts[hi_idx].width < w) : (hi_idx += 1) {}
++            const hi = pts[hi_idx];
++            if (hi.width == w) {
++                val = hi.ms;
++            } else {
++                const lo = pts[hi_idx - 1];
++                const span: f64 = @floatFromInt(hi.width - lo.width);
++                val = lo.ms + (hi.ms - lo.ms) * @as(f64, @floatFromInt(w - lo.width)) / span;
++            }
++        }
++        if (i > 0 and val < prev_val) val = prev_val;
++        prev_val = val;
++        out[i] = .{ .width = w, .ms = val };
++    }
++    return limit;
++}
++
++/// Publishes multi-lane shared verify costs (1..128) with owned storage on Held and enables window_costs_lone + row snapping.
++pub fn setSharedCosts(p: *anyopaque, measured: []const lanes.config.Cost, max_width: usize, snap_rows: bool) void {
++    const h: *Held = @ptrCast(@alignCast(p));
++    h.n_shared_costs = buildSharedCosts(measured, max_width, &h.shared_costs);
++    h.snap_shared_rows = snap_rows and h.n_shared_costs > 0;
++    if (h.n_shared_costs > 0) {
++        const w16 = if (h.n_shared_costs >= 16) h.shared_costs[15].ms else h.shared_costs[h.n_shared_costs - 1].ms;
++        const w32 = if (h.n_shared_costs >= 32) h.shared_costs[31].ms else h.shared_costs[h.n_shared_costs - 1].ms;
++        const w64 = if (h.n_shared_costs >= 64) h.shared_costs[63].ms else h.shared_costs[h.n_shared_costs - 1].ms;
++        const wmax = h.shared_costs[h.n_shared_costs - 1].ms;
++        std.log.info("flashnext: DFlash2 shared costs 1..{d} (lone untouched, snap={}): 16={d:.1}ms 32={d:.1}ms 64={d:.1}ms {d}={d:.1}ms", .{ h.n_shared_costs, h.snap_shared_rows, w16, w32, w64, h.n_shared_costs, wmax });
++    }
++}
++
++test "buildSharedCosts: monotone affine continuation 1..128 straddling 33 and 64 without through-origin cliff" {
++    const t = std.testing;
++    var out: [128]lanes.config.Cost = undefined;
++    const pts = [_]lanes.config.Cost{
++        .{ .width = 1, .ms = 16.7 },
++        .{ .width = 8, .ms = 22.2 },
++        .{ .width = 16, .ms = 28.5 },
++        .{ .width = 32, .ms = 40.0 },
++        .{ .width = 36, .ms = 44.0 },
++        .{ .width = 64, .ms = 60.0 },
++        // duplicate overrides, non-finite ignored
++        .{ .width = 64, .ms = 58.0 },
++        .{ .width = 96, .ms = std.math.nan(f64) },
++    };
++    const n = buildSharedCosts(&pts, 128, &out);
++    try t.expectEqual(@as(usize, 128), n);
++    try t.expectApproxEqAbs(@as(f64, 16.7), out[0].ms, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 40.0), out[31].ms, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 44.0), out[35].ms, 1e-9);
++    try t.expectApproxEqAbs(@as(f64, 58.0), out[63].ms, 1e-9);
++    // Tail slope = (58 - 44) / (64 - 36) = 0.5 ms/row -> 128 = 58 + 0.5 * 64 = 90.0 (NOT 58*2 = 116 through origin).
++    try t.expectApproxEqAbs(@as(f64, 90.0), out[127].ms, 1e-9);
++    for (1..n) |i| try t.expect(out[i].ms >= out[i - 1].ms and std.math.isFinite(out[i].ms));
++}
++
+ fn reserve(p: *anyopaque, streams: u32) anyerror!void {
+     const h: *Held = @ptrCast(@alignCast(p));
+     try h.draft.reserve(streams);
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_glue.zig b/TensorFold/zig/src/families/flashnext/cuda_glue.zig
+index 7589bfe..d747f2a 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_glue.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_glue.zig
+@@ -64,6 +64,7 @@ const Fns = struct {
+     wbn_slices_s4: cuda.Function,
+     wbn_bf16_s4: cuda.Function,
+     tap: cuda.Function, // fn_tap_rows: a drafter's tap of the streams into its ring
++    tap_lanes: cuda.Function, // fn_tap_rows_lanes: device-table multi-lane tap (one launch across all lanes)
+     normalize: cuda.Function,
+     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
+     dense_mix8: cuda.Function, // fn_hc_dense_mix's bits, a warp a 32-column group, eight a block
+@@ -207,6 +208,7 @@ pub const Glue = struct {
+             .wbn_slices_s4 = try g.hc.function("fn_hc_writeback_norm_slices_s4"),
+             .wbn_bf16_s4 = try g.hc.function("fn_hc_writeback_norm_bf16_s4"),
+             .tap = try g.hc.function("fn_tap_rows"),
++            .tap_lanes = try g.hc.function("fn_tap_rows_lanes"),
+             .normalize = try g.hc.function("fn_hc_normalize"),
+             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
+             .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
+@@ -781,6 +783,16 @@ pub const Glue = struct {
+         try go(g.f.tap, s, .{ rows, 1, 1 }, 256, 0, &a);
+     }
+ 
++    /// Multi-lane device-table tap across `rows` total batch rows (reads per-lane ring ptrs from `extra[2*32..]`).
++    pub fn tapRowsLanes(g: *const Glue, s: cuda.Stream, h: u64, extra: u64, li: u64, ring_rows: usize, width: usize, at: usize, rows: usize, d: usize, ss: usize, mode: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(h);
++        a.add(extra);
++        a.add(li);
++        ints(&a, &.{ ring_rows, width, at, d, ss, mode });
++        try goPdl(g.f.tap_lanes, s, .{ rows, 1, 1 }, 256, 0, &a, g.route.pdl);
++    }
++
+     /// hcWriteback then hcNormalize with `scale` into `norm`: vectorized stream-parallel (rows, 4) for MODE 0/4/5 < sms (min 64) + PDL!
+     pub fn hcWritebackNorm(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, scale: u64, norm: u64, eps: f32, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
+         if (dims != 2048 or streams != 4) return error.RowShape;
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_lanes_taps.zig b/TensorFold/zig/src/families/flashnext/cuda_lanes_taps.zig
+index d0ce1e4..5935764 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_lanes_taps.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -106,16 +106,121 @@ pub fn openDrafter(comptime Cuda: type) fn (std.mem.Allocator, std.Io, *anyopaqu
+             const one = try windowMs(own, io, 1);
+             const eight = try windowMs(own, io, 8);
+             @import("cuda_dflash.zig").setCosts(opened.ctx, one, @max(0, eight - one) / 7.0);
++            if (taps.w2G1On()) {
++                probeSharedCosts(own, io, opened.ctx, one, eight);
++            }
+             return opened;
+         }
+     }.open;
+ }
+ 
++/// Multi-lane boot probes on scratch seqs with NO tap rings bound; clears window graph caches afterwards.
++/// Probe widths straddle kernel-switch boundaries 33, 64, and 128; unreachable/OOM widths fall back to affine continuation.
++fn probeSharedCosts(own: anytype, io: std.Io, ctx: *anyopaque, one: f64, eight: f64) void {
++    const mtp = @import("cuda_mtp.zig");
++    const prompt = @import("cuda_prompt.zig");
++    const env_rows = @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows) catch mtp.round_rows;
++    const logits_rows = own.logits.len / (wt.vocab * 2);
++    const eff_cap = @min(@min(@min(env_rows, mtp.round_rows), own.engine.chunk), @min(logits_rows, 128));
++    const max_rpl = @min(mtp.window(), 8);
++
++    const saved_plan = taps.plan;
++    taps.plan = .{};
++    defer taps.plan = saved_plan;
++
++    var points: [16]lanes.config.Cost = undefined;
++    var n_pts: usize = 0;
++    points[n_pts] = .{ .width = 1, .ms = one };
++    n_pts += 1;
++    if (eff_cap >= 8) {
++        points[n_pts] = .{ .width = 8, .ms = eight };
++        n_pts += 1;
++    }
++
++    const Spec = struct { lanes: usize, rpl: usize };
++    const specs = [_]Spec{
++        .{ .lanes = 2, .rpl = 1 }, // 2
++        .{ .lanes = 2, .rpl = 4 }, // 8 (overrides lone 8 with actual shared pass)
++        .{ .lanes = 4, .rpl = 4 }, // 16
++        .{ .lanes = 8, .rpl = 3 }, // 24
++        .{ .lanes = 8, .rpl = 4 }, // 32 (< 33)
++        .{ .lanes = 12, .rpl = 3 }, // 36 (> 33)
++        .{ .lanes = 12, .rpl = 4 }, // 48
++        .{ .lanes = 16, .rpl = 4 }, // 64
++        .{ .lanes = 16, .rpl = 6 }, // 96
++        .{ .lanes = 16, .rpl = 8 }, // 128
++    };
++
++    var max_lanes: usize = 0;
++    for (specs) |sp| {
++        if (sp.lanes * sp.rpl <= eff_cap and sp.rpl <= max_rpl) max_lanes = @max(max_lanes, sp.lanes);
++    }
++
++    var seqs: [16]prompt.Seq = undefined;
++    var made: usize = 0;
++    defer {
++        own.stream.synchronize() catch {};
++        own.engine.graphs.clear(own.gpa);
++        for (seqs[0..made]) |*sq| sq.deinit(own.gpa);
++    }
++    while (made < max_lanes) {
++        seqs[made] = own.engine.newSeq(64) catch |err| {
++            std.log.warn("flashnext: shared cost probe stopped at {d}/{d} scratch seqs ({s}); using affine tail", .{ made, max_lanes, @errorName(err) });
++            break;
++        };
++        made += 1;
++    }
++
++    var ids: [8]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
++    var wins: [16]prompt.Engine.Window = undefined;
++    for (specs) |sp| {
++        const total = sp.lanes * sp.rpl;
++        if (total > eff_cap or sp.rpl > max_rpl or sp.lanes > made or n_pts >= points.len) continue;
++        var best: f64 = std.math.inf(f64);
++        var ok = true;
++        for (0..3) |_| {
++            for (0..sp.lanes) |i| {
++                seqs[i].fed = 0;
++                seqs[i].history = .{ 0, 0 };
++                wins[i] = .{ .seq = &seqs[i], .ids = ids[0..sp.rpl] };
++            }
++            own.stream.synchronize() catch {
++                ok = false;
++                break;
++            };
++            const t0 = std.Io.Clock.awake.now(io);
++            own.engine.windows(@TypeOf(own.tri()), own.tri(), wins[0..sp.lanes], own.logits.ptr) catch |err| {
++                std.log.warn("flashnext: shared cost probe {d}x{d}={d} failed ({s}); skipping", .{ sp.lanes, sp.rpl, total, @errorName(err) });
++                ok = false;
++                break;
++            };
++            own.stream.synchronize() catch {
++                ok = false;
++                break;
++            };
++            const elapsed = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
++            if (std.math.isFinite(elapsed) and elapsed > 0) best = @min(best, elapsed);
++        }
++        if (ok and std.math.isFinite(best) and best > 0) {
++            points[n_pts] = .{ .width = @intCast(total), .ms = best };
++            n_pts += 1;
++        }
++    }
++    @import("cuda_dflash.zig").setSharedCosts(ctx, points[0..n_pts], @min(mtp.round_rows, 128), true);
++}
++
+ /// The quickest of three passes of `rows` rows on a scratch sequence, in ms.
+ fn windowMs(own: anytype, io: std.Io, rows: usize) !f64 {
+-    var seq = try own.engine.newSeq(64);
+-    defer seq.deinit(own.gpa);
+-    var ids: [8]u32 = undefined;
++    if (rows == 0 or rows > 16) return error.UnexpectedTensor;
++    const cap = @max(@as(usize, 64), 3 * rows + 16);
++    var seq = try own.engine.newSeq(cap);
++    defer {
++        own.stream.synchronize() catch {};
++        own.engine.graphs.clear(own.gpa);
++        seq.deinit(own.gpa);
++    }
++    var ids: [16]u32 = undefined;
+     for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
+     var best: f64 = std.math.inf(f64);
+     for (0..3) |_| {
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_launch.zig b/TensorFold/zig/src/families/flashnext/cuda_launch.zig
+index 10abe24..f4b6f5a 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_launch.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_launch.zig
+@@ -167,6 +167,12 @@ pub const Tri = struct {
+         try g.tapRows(t.s, h, pos, ring, ring_rows, width, at, rows, d, ss, mode);
+     }
+ 
++    /// glue.tapRowsLanes: single-launch device-table multi-lane drafter tap (our glue only).
++    pub fn tapRowsLanes(t: Tri, h: u64, extra: u64, li: u64, ring_rows: usize, width: usize, at: usize, rows: usize, d: usize, ss: usize, mode: usize) !void {
++        const g = t.own orelse return error.NativeGlueRequired;
++        try g.tapRowsLanes(t.s, h, extra, li, ring_rows, width, at, rows, d, ss, mode);
++    }
++
+     /// glue.rmsnorm per row and `group` features: bf16 out [rows, dims] and 32-group sums; x rows `x_stride` apart.
+     pub fn rmsnorm(t: Tri, x: u64, w: u64, out: u64, xs: u64, eps: f32, x_stride: usize, rows: usize, dims: usize, group: usize) !void {
+         if (t.glue("_rmsnorm")) |g| return g.rmsnorm(t.s, x, w, out, xs, eps, x_stride, rows, dims, group);
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_window_graph.zig b/TensorFold/zig/src/families/flashnext/cuda_window_graph.zig
+index 3791d38..ce137ba 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -228,6 +228,7 @@ pub const SharedKey = struct {
+         var h: Hash = .{};
+         var rows: usize = 0;
+         var all_no_logits = true;
++        var any_streams = false;
+         var max_rows: usize = 0;
+         var max_blocks: usize = 0;
+         var max_cap: usize = 0;
+@@ -235,6 +236,7 @@ pub const SharedKey = struct {
+         for (lanes) |l| {
+             rows += l.rows;
+             if (l.logits != 0) all_no_logits = false;
++            if (l.streams != 0) any_streams = true;
+             max_rows = @max(max_rows, l.rows);
+             max_cap = @max(max_cap, l.seq.cap);
+             if (l.keep) |kp| {
+@@ -255,7 +257,9 @@ pub const SharedKey = struct {
+             if (ends / wt.index_ratio > wt.index_top) max_blocks = @max(max_blocks, @min(parts.scoreStride(l.seq.cap), cdiv(ends, wt.index_ratio)));
+         }
+         const gdn_lanes = @import("cuda_batch_gdn_lanes.zig");
+-        const device_lanes = attn and lanes.len >= 2 and lanes.len <= gdn_lanes.gdn_lanes_max and all_no_logits and max_rows < 64 and gdn_lanes.on() and !@import("cuda_batch_taps.zig").on();
++        const taps = @import("cuda_batch_taps.zig");
++        const taps_on = taps.on();
++        const device_lanes = attn and lanes.len >= 2 and lanes.len <= gdn_lanes.gdn_lanes_max and all_no_logits and max_rows < 64 and gdn_lanes.on() and (!taps_on or taps.w2G1On());
+         if (device_lanes) {
+             const batch_lanes = @import("cuda_batch_lanes.zig");
+             const widest_b = batch_lanes.widestBucket(max_rows);
+@@ -298,7 +302,16 @@ pub const SharedKey = struct {
+             h.fixed(@intFromBool(score_d16));
+             const sel_tiles: usize = if (long_sel) selectLongTiles(rows, max_blocks) else 0;
+             h.fixed(@intFromBool(long_sel));
+-            h.values(&[_]u64{ score_tiles, sel_tiles, nb, b_fine, b_128, b_512, s.h, s.cap, scores, model, out });
++            h.fixed(@intFromBool(any_streams));
++            h.fixed(@intFromBool(qh > 8 and has_sparse and rows < 10));
++            h.fixed(@intFromBool(taps_on));
++            if (taps_on) {
++                h.fixed(taps.plan.n);
++                h.fixed(@intFromEnum(taps.plan.mode));
++                for (taps.plan.layers[0..taps.plan.n]) |tl| h.fixed(tl);
++                h.values(&[_]u64{taps.plan.ring_rows});
++            }
++            h.values(&[_]u64{ score_tiles, sel_tiles, nb, b_fine, b_128, b_512, s.h, s.cap, s.lanes_tab, s.gdn_lanes_tab, scores, model, out });
+             return .{ .lanes = @intCast(lanes.len), .rows = @intCast(rows), .attn = attn, .head_reduce = head_reduce, .shape = h.shape.final(), .moving = h.moving.final() };
+         }
+         rows = 0;
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_window_graph_test.zig b/TensorFold/zig/src/families/flashnext/cuda_window_graph_test.zig
+index 65773f1..55d53be 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_window_graph_test.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_window_graph_test.zig
+@@ -404,6 +404,8 @@ test "shared window keys: canonical device_lanes ignores per-lane row permutatio
+     var s: parts.Scratch = undefined;
+     s.h = 0x3000;
+     s.cap = 64;
++    s.lanes_tab = 0x7000;
++    s.gdn_lanes_tab = 0x8000;
+     var l0 = laneOf(&d, &q0, &b0);
+     var l1 = laneOf(&d, &q1, &b1);
+     l0.pos = 100;
+@@ -417,4 +419,24 @@ test "shared window keys: canonical device_lanes ignores per-lane row permutatio
+     b0[0].ptr += 0x1000;
+     const k_b = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+     try t.expectEqual(k_a, k_b);
++    // Toggling any_streams must separate shape slots so fn_scatter_lane_streams is never skipped on replay.
++    l0.streams = 0x9000;
++    const k_streams = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
++    try t.expect(!std.meta.eql(wg.slotOf(k_a), wg.slotOf(k_streams)));
++    l0.streams = 0;
++    // With external drafter taps active (G1), device_lanes stays enabled and hashes tap plan + ring_rows.
++    const taps = @import("cuda_batch_taps.zig");
++    const saved_plan = taps.plan;
++    defer taps.plan = saved_plan;
++    taps.plan = .{ .layers = .{ 4, 12, 20, 28, 36, 0, 0, 0 }, .n = 5, .ring_rows = 4480, .mode = .mixed };
++    const k_tap_a = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
++    try t.expect(!std.meta.eql(wg.slotOf(k_a), wg.slotOf(k_tap_a)));
++    l0.rows = 2;
++    l1.rows = 4;
++    const k_tap_b = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
++    try t.expectEqual(k_tap_a, k_tap_b);
++    s.lanes_tab = 0x7100;
++    const k_tap_moved = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
++    try t.expect(!std.meta.eql(k_tap_b, k_tap_moved));
++    try t.expectEqual(wg.slotOf(k_tap_b), wg.slotOf(k_tap_moved));
+ }
+diff --git a/TensorFold/zig/src/families/qwen3_5/cuda_draft_frame.zig b/TensorFold/zig/src/families/qwen3_5/cuda_draft_frame.zig
+index 5457ba4..6076b10 100644
+--- a/TensorFold/zig/src/families/qwen3_5/cuda_draft_frame.zig
++++ b/TensorFold/zig/src/families/qwen3_5/cuda_draft_frame.zig
+@@ -89,8 +89,21 @@ pub fn headSupportsPruning(h: layers.Proj) bool {
+     return h != .tfq5;
+ }
+ 
+-/// An N-node tree cannot reach past draft row N; explicit lanes retain their full candidate rows.
++/// TF_FLASHNEXT_W2_G1=0 disables Wave 2 G1 block=8 scored-head prefix pruning.
++fn w2G1On() bool {
++    const v = std.c.getenv("TF_FLASHNEXT_W2_G1") orelse return true;
++    return v[0] != '0';
++}
++
++/// An N-node tree (block=16) cannot reach past draft row N; a plain chain (block=8, G1) only needs max(depth) rows
++/// clamped to 1..block-1 (retaining all 8 attention rows); explicit lanes always retain their full candidate rows.
+ pub fn selectionRows(block: usize, nodes: usize, items: []const dr.Hold) usize {
++    if (block == 8 and w2G1On()) {
++        for (items) |it| if (it.lanes != null) return block - 1;
++        var max_depth: usize = 0;
++        for (items) |it| max_depth = @max(max_depth, it.depth);
++        return @max(@as(usize, 1), @min(block - 1, max_depth));
++    }
+     if (block != 16 or nodes == 0) return block - 1;
+     for (items) |it| if (it.lanes != null) return block - 1;
+     return @min(block - 1, nodes);
+@@ -160,9 +173,9 @@ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx)
+     errdefer cuda.completion.drain(e.d, e.stream, "a failed DFlash frame did not drain before its pinned staging was reused");
+     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(d.ids, st.ptr, B * 4, e.stream.handle), "cuMemcpyHtoDAsync");
+     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(d.segments, st.ptr + segments_at, items.len * @sizeOf(Segment), e.stream.handle), "cuMemcpyHtoDAsync");
+-    const per_stream = selectionRowsFor(d, items);
+-    const rows = items.len * per_stream;
+     const mixed = mixedHeadPath(d, contexts);
++    const per_stream = if (c.block == 8 and mixed) c.block - 1 else selectionRowsFor(d, items);
++    const rows = items.len * per_stream;
+     const spanned = try draft.graphs.holdRows(d, items.len, contexts, narrow(contexts), per_stream, kernels);
+     if (!mixed) try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + words_at, d.words, rows * lp_words * 4, e.stream.handle), "cuMemcpyDtoHAsync");
+     try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + hp_at, d.hp, rows * c.rank * 2, e.stream.handle), "cuMemcpyDtoHAsync");
+diff --git a/TensorFold/zig/src/families/qwen3_5/cuda_draft_graphs.zig b/TensorFold/zig/src/families/qwen3_5/cuda_draft_graphs.zig
+index f5ba5cf..ea090c0 100644
+--- a/TensorFold/zig/src/families/qwen3_5/cuda_draft_graphs.zig
++++ b/TensorFold/zig/src/families/qwen3_5/cuda_draft_graphs.zig
+@@ -212,7 +212,7 @@ fn holdKey(streams: usize, per_stream: usize, contexts: anytype, narrow: bool, p
+     return .{ .streams = @intCast(streams), .per_stream = @intCast(per_stream), .narrow = narrow, .projection_role = projection_role, .width_mask = width_mask };
+ }
+ 
+-/// Eight resident variants per stream count bound graph memory; a ninth evicts one.
++/// Sixteen resident variants per stream count bound graph memory (covers per_stream 1..7 x width_mask without thrashing).
+ fn boundHolds(g: *Graphs, streams: u8) ?HoldKey {
+     var count: usize = 0;
+     var evict: ?HoldKey = null;
+@@ -221,7 +221,7 @@ fn boundHolds(g: *Graphs, streams: u8) ?HoldKey {
+         count += 1;
+         if (evict == null) evict = entry.key_ptr.*;
+     };
+-    if (count < 8) return null;
++    if (count < 16) return null;
+     const key = evict.?;
+     g.holds.getPtr(key).?.exec.deinit();
+     _ = g.holds.remove(key);
+diff --git a/TensorFold/zig/src/families/qwen3_5/cuda_draft_head_test.zig b/TensorFold/zig/src/families/qwen3_5/cuda_draft_head_test.zig
+index fc016c5..5b0c015 100644
+--- a/TensorFold/zig/src/families/qwen3_5/cuda_draft_head_test.zig
++++ b/TensorFold/zig/src/families/qwen3_5/cuda_draft_head_test.zig
+@@ -90,6 +90,20 @@ test "DFlash head pruning: selectionRows boundaries and exact-only guards" {
+     };
+ 
+     try t.expectEqual(@as(usize, 7), selectionRows(8, 4, &plain));
++    const zero_depth = [_]dr.Hold{
++        .{ .stream = @ptrFromInt(0x1000), .pending = 1, .position = 10, .depth = 0 },
++    };
++    const shallow = [_]dr.Hold{
++        .{ .stream = @ptrFromInt(0x1000), .pending = 1, .position = 10, .depth = 2 },
++        .{ .stream = @ptrFromInt(0x2000), .pending = 2, .position = 11, .depth = 4 },
++    };
++    const shallow_lanes = [_]dr.Hold{
++        shallow[0],
++        .{ .stream = @ptrFromInt(0x2000), .pending = 2, .position = 11, .depth = 2, .lanes = &shape },
++    };
++    try t.expectEqual(@as(usize, 1), selectionRows(8, 0, &zero_depth));
++    try t.expectEqual(@as(usize, 4), selectionRows(8, 0, &shallow));
++    try t.expectEqual(@as(usize, 7), selectionRows(8, 0, &shallow_lanes));
+     try t.expectEqual(@as(usize, 15), selectionRows(16, 0, &plain));
+     for (1..15) |nodes| try t.expectEqual(nodes, selectionRows(16, nodes, &plain));
+     try t.expectEqual(@as(usize, 15), selectionRows(16, 15, &plain));
+diff --git a/TensorFold/zig/src/platform/environment.zig b/TensorFold/zig/src/platform/environment.zig
+index 82da24d..3dd7bf2 100644
+--- a/TensorFold/zig/src/platform/environment.zig
++++ b/TensorFold/zig/src/platform/environment.zig
+@@ -299,6 +299,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_W2_G1", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 2 G1 DFlash2 shared pricing, device-lane taps, bucketed row snapping, and block=8 head pruning; default 1)" },
+     .{ .name = "TF_FLASHNEXT_DENSE_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_HC_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default follows TF_FLASHNEXT_DENSE_FP8)" },
+     .{ .name = "TF_FLASHNEXT_HEAD_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/TensorFold/zig/src/platform/environment_flashnext_test.zig b/TensorFold/zig/src/platform/environment_flashnext_test.zig
+index 5bdadc6..022eabf 100644
+--- a/TensorFold/zig/src/platform/environment_flashnext_test.zig
++++ b/TensorFold/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 67 settings: 42 switches, 15 integers, 4 reals, 6 structured" {
++test "Flash Next strict env: the table holds all 68 settings: 43 switches, 15 integers, 4 reals, 6 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 42, 15, 4, 6 }, counts);
++    try t.expectEqual([4]usize{ 43, 15, 4, 6 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+-- 
+2.43.0
+

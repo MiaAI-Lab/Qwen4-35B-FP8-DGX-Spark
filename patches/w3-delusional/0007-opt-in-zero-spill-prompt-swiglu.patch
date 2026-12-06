@@ -1,0 +1,198 @@
+From ee5a09eb1df38b026aec9f1f871fdc904f12ff95 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Mon, 7 Dec 2026 03:53:53 +0500
+Subject: [PATCH 7/8] perf(flashnext): opt-in zero-spill tf_nvfp4_prompt_swiglu
+ prefill gate-up (TF_FLASHNEXT_PROMPT_SWIGLU)
+
+Sweeping 50+ strictly bit-exact FACT=true variants of tf_nvfp4_fact_swiglu on GB10
+sm_121 showed that every 0 B-spill FACT=true variant regresses at n=4352 uniform
+(-7.3% to -49.1%; 2-kernel full+tail breaks expert L2 locality at -32.4%). Keep
+tf_nvfp4_fact_swiglu and nvfp4_experts.fatbin untouched for default Exact mode.
+
+Add opt-in TF_FLASHNEXT_PROMPT_SWIGLU (default 0, strictly gated on hooks.prompt
+and pt != 16, hashed into disk prefix cache key bit 8) routing prefill SwiGLU
+gate-up to the precompiled zero-spill tf_nvfp4_prompt_swiglu (209 regs, 0 B stack,
+0/0 B spills; exact BF16 e2m1*e4m3 W4A16 dequant, zero activation quantization):
+- n=4352 uniform:  2.5187 -> 2.0835 ms (1.21x, -17.28%)
+- n=4352 zipf-0.7: 2.7142 -> 2.3432 ms (1.16x, -13.67%)
+- n=8192 zipf-0.7: 4.8114 -> 3.9059 ms (1.23x, -18.82%)
+- rel_rmse vs fact_swiglu: 1.057e-4 (lim=0), 4.761e-5 (lim=7), 0 non-finite
+- compute-sanitizer memcheck/racecheck/synccheck: 0 errors / 0 hazards
+---
+ .../families/flashnext/cuda_batch_kernels.zig |  2 ++
+ .../zig/src/families/flashnext/cuda_disk.zig  |  4 +--
+ .../families/flashnext/cuda_moe_native.zig    |  4 +--
+ .../families/flashnext/cuda_nvfp4_tile.zig    | 18 +++++++++++
+ .../flashnext/cuda_nvfp4_tile_test.zig        | 32 +++++++++++++++++++
+ TensorFold/zig/src/platform/environment.zig   |  1 +
+ .../platform/environment_flashnext_test.zig   |  4 +--
+ 7 files changed, 59 insertions(+), 6 deletions(-)
+
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig b/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 72a7574..7494e79 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -130,6 +130,7 @@ pub const Forms = struct {
+     in_pass: bool = true, // TF_FLASHNEXT_KEEP_INPASS
+     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
+     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
++    prompt_swiglu: bool = false, // TF_FLASHNEXT_PROMPT_SWIGLU (opt-in zero-spill prefill gate-up)
+     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+ 
+     pub fn resolve() Forms {
+@@ -140,6 +141,7 @@ pub const Forms = struct {
+             .in_pass = @import("cuda_lanes_snap.zig").keepInPass(),
+             .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
+             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
++            .prompt_swiglu = @import("cuda_nvfp4_tile.zig").promptSwiglu(),
+             .readout_fused = @import("readout_fused.zig").on(),
+         };
+     }
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_disk.zig b/TensorFold/zig/src/families/flashnext/cuda_disk.zig
+index 543eb52..0fba105 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_disk.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_disk.zig
+@@ -136,8 +136,8 @@ pub fn policyOf(c: anytype) [13]u64 {
+         @intFromBool(f.in_pass),
+         f.readout_rows,
+         f.fact_rows,
+-        // TF_FLASHNEXT_PROMPT_EXPERT_TILE, _PROMPT_BF16 and TF_NVFP4_DECODE_WARPS as the kernels loaded
+-        if (k.expert_tile) |x| 1 + @as(u64, @backingInt(x.selection)) else 0,
++        // TF_FLASHNEXT_PROMPT_EXPERT_TILE (bits 0..7) and TF_FLASHNEXT_PROMPT_SWIGLU (bit 8, 0 leaves key unchanged)
++        @as(u64, if (k.expert_tile) |x| 1 + @as(u64, @backingInt(x.selection)) else 0) | (@as(u64, @intFromBool(f.prompt_swiglu)) << 8),
+         @intFromBool(k.native_lane.prompt != null),
+         // TF_QMMF_HALF_BELOW: a pass of 16 rows or fewer takes the lane's 32-column BF16 and MXFP8 tile below it
+         k.native_lane.half_below,
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig b/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig
+index b85730b..9ad56da 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -216,7 +216,7 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs:
+                     }
+                 }
+                 const items = cuda.grouped.maxItems(pairs, e, pt);
+-                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
++                try nvfp4_tile.runFor(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, self.hooks.prompt);
+                 try self.k.nvfp4.runFactDownWeighted(self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.wts, s.moe_f32, s.slots, items, skip);
+                 self.pending_f32 = true;
+                 return;
+@@ -236,7 +236,7 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs:
+                 try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+             }
+             const items = cuda.grouped.maxItems(pairs, e, pt);
+-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
++            try nvfp4_tile.runFor(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, self.hooks.prompt);
+             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+         },
+         .fp8g => {
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+index 3c513a8..c67a49e 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile.zig
+@@ -9,6 +9,11 @@ pub fn factRows() usize {
+     return if (r == 0) std.math.maxInt(usize) else r;
+ }
+ 
++/// Opt-in zero-spill prefill gate-up (`tf_nvfp4_prompt_swiglu`, 209 regs, 0 B stack/spills, exact BF16 e2m1*e4m3 W4A16 dequant).
++pub fn promptSwiglu() bool {
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_SWIGLU", false) catch false;
++}
++
+ /// Pairs a routed item holds for an n-row pass: the prompt tile's, an expert's weights read once an item, or 16.
+ pub fn size(k: anytype, n: usize) usize {
+     return if (n >= k.forms.fact_rows) cuda.experts.promptTile(.nvfp4) else 16;
+@@ -21,6 +26,19 @@ pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cud
+     return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
+ }
+ 
++/// Pass-kind-gated dispatch: when `is_prompt` (`hooks.prompt`) and `TF_FLASHNEXT_PROMPT_SWIGLU=1` (and no K32 tile overrides),
++/// dispatches NVFP4 SwiGLU gate-up to precompiled zero-spill `tf_nvfp4_prompt_swiglu` (decode strictly keeps `runFact`/`waves`).
++pub fn runFor(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, is_prompt: bool) !void {
++    if (pt != 16 and is_prompt and epi == .up and !l.relu2 and k.expert_tile == null) {
++        const use_prompt = if (comptime @hasField(@TypeOf(k.*), "forms") and @hasField(@TypeOf(k.forms), "prompt_swiglu"))
++            k.forms.prompt_swiglu
++        else
++            false;
++        if (use_prompt) return k.nvfp4.runPrompt(s, epi, in, l, p, out, items, skip);
++    }
++    return run(k, pt, s, epi, in, l, p, out, items, skip);
++}
++
+ test {
+     _ = @import("cuda_nvfp4_tile_test.zig");
+ }
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig b/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
+index 6cbf5df..379ab5b 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
+@@ -62,3 +62,35 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
+         try t.expectEqual(@as(u32, 0), Mock.shared);
+     }
+ }
++
++test "promptSwiglu opt-in routes only hooks.prompt SwiGLU gate-up (pt!=16) to zero-spill tf_nvfp4_prompt_swiglu" {
++    const t = std.testing;
++    var driver: cuda.Driver = undefined;
++    driver.api.cuLaunchKernel = Mock.launch;
++    var k: struct {
++        nvfp4: cuda.experts.Nvfp4Experts,
++        expert_tile: ?cuda.experts_tile.Tile,
++        forms: struct { prompt_swiglu: bool },
++    } = .{ .nvfp4 = undefined, .expert_tile = null, .forms = .{ .prompt_swiglu = false } };
++    k.nvfp4.warps = 4;
++    for (&k.nvfp4.fns, 0..) |*f, i| f.* = Mock.function(&driver, i + 1);
++    for (&k.nvfp4.prompt_fns, 0..) |*f, i| f.* = Mock.function(&driver, i + 11);
++    for (&k.nvfp4.fact_fns, 0..) |*f, i| f.* = Mock.function(&driver, i + 21);
++    k.nvfp4.resident = @splat(64);
++    const s: cuda.Stream = .{ .d = &driver, .handle = null };
++    const layer: cuda.experts.Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale = 40, .down_scale = 50, .width = 160, .dims = 256, .experts = 6, .limit = 3 };
++    const plan: cuda.grouped.Plan = .{ .items = 60, .counts = 70, .members = 80, .rank = 90, .hist = 100 };
++    // Default off: prompt still selects fact_fns[0] (21).
++    try tile.runFor(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, true);
++    try t.expectEqual(@as(usize, 21), Mock.selected);
++    // Opt-in on: prompt selects prompt_fns[1] (12 = tf_nvfp4_prompt_swiglu); decode (is_prompt=false) stays on fact_fns[0] (21) even at pt=64!
++    k.forms.prompt_swiglu = true;
++    try tile.runFor(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, true);
++    try t.expectEqual(@as(usize, 12), Mock.selected);
++    try tile.runFor(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, false);
++    try t.expectEqual(@as(usize, 21), Mock.selected);
++    try tile.runFor(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5, true);
++    try t.expectEqual(@as(usize, 22), Mock.selected);
++    try tile.runFor(&k, 16, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 60, 5, true);
++    try t.expectEqual(@as(usize, 5), Mock.selected);
++}
+diff --git a/TensorFold/zig/src/platform/environment.zig b/TensorFold/zig/src/platform/environment.zig
+index 0321463..a91ad6b 100644
+--- a/TensorFold/zig/src/platform/environment.zig
++++ b/TensorFold/zig/src/platform/environment.zig
+@@ -311,6 +311,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_SHARED_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 3 G5 load-time NVFP4 decode weights for shared expert gate/up/down with dual .fp8g prefill copy; default 0)" },
+     .{ .name = "TF_FLASHNEXT_QSA_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 3 G5 load-time NVFP4 decode weights for QSA qkvo with dual .fp8g prefill copy, keeping index_qk_proj in .fp8g/BF16; default 0)" },
+     .{ .name = "TF_FLASHNEXT_HEAD_FP4", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 3 G5 load-time NVFP4 lm_head decode weights; default 0)" },
++    .{ .name = "TF_FLASHNEXT_PROMPT_SWIGLU", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 routes prompt-pass NVFP4 expert gate-up to zero-spill tf_nvfp4_prompt_swiglu W4A16 exact e2m1*e4m3 dequant; default 0)" },
+     .{ .name = "TF_FLASHNEXT_POOLED_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 quantizes QSA POOLED keys to E4M3 + fp32 scale with W8A8 QMMA scorers when kv8 is on; default 1)" },
+     .{ .name = "TF_FLASHNEXT_MOE_DECODE_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables producer-packed per-32 E4M3 SwiGLU decode MoE + W8A8 QMMA down; default 1)" },
+     .{ .name = "TF_FLASHNEXT_LOOP_DIR", .scope = .flashnext, .kind = .path, .forms = "directory containing loop_adapter_mlx.safetensors and loop_adapter_mlx.json (unset: off)" },
+diff --git a/TensorFold/zig/src/platform/environment_flashnext_test.zig b/TensorFold/zig/src/platform/environment_flashnext_test.zig
+index 7a4465d..be9d765 100644
+--- a/TensorFold/zig/src/platform/environment_flashnext_test.zig
++++ b/TensorFold/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 76 settings: 51 switches, 15 integers, 4 reals, 6 structured" {
++test "Flash Next strict env: the table holds all 77 settings: 52 switches, 15 integers, 4 reals, 6 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 51, 15, 4, 6 }, counts);
++    try t.expectEqual([4]usize{ 52, 15, 4, 6 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+-- 
+2.43.0
+

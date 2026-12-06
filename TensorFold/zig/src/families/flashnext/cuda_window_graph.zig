@@ -22,6 +22,18 @@ pub fn enabled() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH", true) catch true;
 }
 
+/// Multi-lane SharedKey CUDA graphs on by default; TF_FLASHNEXT_SHARED_GRAPH=0 forces eager shared passes for A/B.
+pub fn sharedEnabled() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_SHARED_GRAPH", true) catch true;
+}
+
+/// Whether `Engine.windowsReduce` may capture/replay via `e.graphs.shared`.
+/// Normal serving leaves `Seq.untaught == false`, so `pocket.reads()` returns `.all` even with no pocket loaded;
+/// guard strictly on actual pocket activity (`taught_rows == 0 and !has_pocket`), matching `forwardGraph`.
+pub fn canUseShared(taught_rows: u64, has_pocket: bool, has_media: bool, has_collective: bool, tp_graph_on: bool) bool {
+    return enabled() and sharedEnabled() and taught_rows == 0 and !has_pocket and !has_media and (!has_collective or tp_graph_on);
+}
+
 /// TF_FLASHNEXT_WINDOW_GRAPH_PARITY=1: retain both whole-accept state/spare pointer directions (default: enabled).
 pub fn retainSettleGraphs() bool {
     return @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", true) catch true;

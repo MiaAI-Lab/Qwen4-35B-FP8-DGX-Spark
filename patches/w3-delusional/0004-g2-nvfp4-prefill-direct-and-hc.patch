@@ -1,0 +1,796 @@
+From 9522cb9a840f95e57acc9cbf34c814aef696b174 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Mon, 7 Dec 2026 02:22:31 +0500
+Subject: [PATCH] perf(flashnext): G2 NVFP4 prefill direct s.moe_f32, BF16
+ out_proj, vec HC, cut-aware WY
+
+---
+ .../zig/kernels/cuda/flashnext_gdn_wy.cuh     |  50 +++++++-
+ TensorFold/zig/kernels/cuda/flashnext_hc.cu   | 118 ++++++++++++++++++
+ TensorFold/zig/kernels/cuda/nvfp4_experts.cu  |  70 +++++++++--
+ TensorFold/zig/src/cuda/experts.zig           |  10 ++
+ TensorFold/zig/src/cuda/experts_fact.zig      |  23 ++++
+ .../zig/src/families/flashnext/cuda_batch.zig |  18 ++-
+ .../families/flashnext/cuda_batch_kernels.zig |   8 +-
+ .../families/flashnext/cuda_batch_side.zig    |   1 +
+ .../src/families/flashnext/cuda_gdn_fused.zig |  13 ++
+ .../zig/src/families/flashnext/cuda_glue.zig  |  30 ++++-
+ .../families/flashnext/cuda_moe_native.zig    |  79 ++++++++++--
+ .../families/flashnext/cuda_split_lane.zig    |  15 +++
+ TensorFold/zig/src/platform/environment.zig   |   1 +
+ .../platform/environment_flashnext_test.zig   |   4 +-
+ 14 files changed, 407 insertions(+), 33 deletions(-)
+
+diff --git a/TensorFold/zig/kernels/cuda/flashnext_gdn_wy.cuh b/TensorFold/zig/kernels/cuda/flashnext_gdn_wy.cuh
+index ba24648..e07b580 100644
+--- a/TensorFold/zig/kernels/cuda/flashnext_gdn_wy.cuh
++++ b/TensorFold/zig/kernels/cuda/flashnext_gdn_wy.cuh
+@@ -58,13 +58,15 @@ __device__ __forceinline__ void inv16_lower(const float (*A)[CS + 1], int r0, __
+     }
+ }
+ 
+-template <int NK, int NV, bool FUSE_NORM = false>
++template <int NK, int NV, bool FUSE_NORM = false, bool WITH_CUTS = false>
+ __device__ __forceinline__ void run(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
+         const float* __restrict__ dt_bias, const float* __restrict__ state_in, float* __restrict__ state_out,
+         int rows, __nv_bfloat16* __restrict__ ys_out,
+-        const __nv_bfloat16* __restrict__ norm_w = nullptr, float eps = 1e-6f) {
++        const __nv_bfloat16* __restrict__ norm_w = nullptr, float eps = 1e-6f,
++        int cut0_row = 0, float* __restrict__ cut0_state = nullptr,
++        int cut1_row = 0, float* __restrict__ cut1_state = nullptr) {
+     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     extern __shared__ __align__(16) unsigned char smem_raw[];
+     CompactSmem& sm = *reinterpret_cast<CompactSmem*>(smem_raw);
+@@ -74,7 +76,6 @@ __device__ __forceinline__ void run(
+     const int g8 = lane >> 2, t4 = lane & 3;
+     const int wm = warp >> 1, wn = warp & 1;
+     const int w2m = warp >> 2, w4n = warp & 3;
+-    const int chunks = (rows + CS - 1) / CS;
+ 
+     const float nea = -expf(a_log[hv]);
+     const float dtb = dt_bias[hv];
+@@ -103,8 +104,13 @@ __device__ __forceinline__ void run(
+         S[nt][0] = fa.x; S[nt][1] = fa.y; S[nt][2] = fb.x; S[nt][3] = fb.y;
+     }
+ 
+-    for (int ci = 0; ci < chunks; ++ci) {
+-        const int r0 = ci * CS, n = min(CS, rows - r0);
++    for (int r0 = 0; r0 < rows; ) {
++        int end = min(rows, r0 + CS);
++        if constexpr (WITH_CUTS) {
++            if (cut0_row > r0 && cut0_row < end) end = cut0_row;
++            if (cut1_row > r0 && cut1_row < end) end = cut1_row;
++        }
++        const int n = end - r0;
+         const int n_win = n + TAPS - 1;
+         for (int e = tid; e < n_win * (DK / 8); e += 256) {
+             const int j = e / (DK / 8), c8 = (e % (DK / 8)) * 8;
+@@ -449,7 +455,30 @@ __device__ __forceinline__ void run(
+                 mma(S[nt + 1], a, b[2], b[3]);
+             }
+         }
++        if constexpr (WITH_CUTS) {
++            // Both blockIdx.y halves (v0 = 0 and v0 = 64) store their disjoint 64-row state slices independently.
++            // Check cut0 and cut1 separately (not else-if) so duplicate cuts (cut0 == cut1) populate both destinations.
++            if (cut0_row == end && cut0_state != nullptr) {
++#pragma unroll
++                for (int nt = 0; nt < 8; ++nt) {
++                    const int col = wn * 64 + nt * 8 + 2 * t4;
++                    const int r_a = v0 + wm * 16 + g8;
++                    *reinterpret_cast<float2*>(cut0_state + sbase + (size_t)r_a * DK + col) = make_float2(S[nt][0], S[nt][1]);
++                    *reinterpret_cast<float2*>(cut0_state + sbase + (size_t)(r_a + 8) * DK + col) = make_float2(S[nt][2], S[nt][3]);
++                }
++            }
++            if (cut1_row == end && cut1_state != nullptr) {
++#pragma unroll
++                for (int nt = 0; nt < 8; ++nt) {
++                    const int col = wn * 64 + nt * 8 + 2 * t4;
++                    const int r_a = v0 + wm * 16 + g8;
++                    *reinterpret_cast<float2*>(cut1_state + sbase + (size_t)r_a * DK + col) = make_float2(S[nt][0], S[nt][1]);
++                    *reinterpret_cast<float2*>(cut1_state + sbase + (size_t)(r_a + 8) * DK + col) = make_float2(S[nt][2], S[nt][3]);
++                }
++            }
++        }
+         __syncthreads();
++        r0 = end;
+     }
+ 
+ #pragma unroll
+@@ -470,6 +499,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) fn_gdn_wy(
+     gdn_wy::run<16, 32>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, ys_out);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256, 2) fn_gdn_wy_cuts(
++        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
++        const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
++        const float* __restrict__ dt_bias, const float* __restrict__ state_in, float* __restrict__ state_out,
++        int rows, __nv_bfloat16* __restrict__ ys_out,
++        int cut0_row, float* __restrict__ cut0_state,
++        int cut1_row, float* __restrict__ cut1_state) {
++    gdn_wy::run<16, 32, false, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, ys_out, nullptr, 1e-6f,
++                                     cut0_row, cut0_state, cut1_row, cut1_state);
++}
++
+ extern "C" __global__ void __launch_bounds__(256, 2) fn_gdn_wy_h8(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
+diff --git a/TensorFold/zig/kernels/cuda/flashnext_hc.cu b/TensorFold/zig/kernels/cuda/flashnext_hc.cu
+index ed5e465..9fe2427 100644
+--- a/TensorFold/zig/kernels/cuda/flashnext_hc.cu
++++ b/TensorFold/zig/kernels/cuda/flashnext_hc.cu
+@@ -123,6 +123,124 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_bf16(const __n
+     hc_writeback<5>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, 0, D, S, 0, 1, 1);
+ }
+ 
++// Vectorized uint4/float4 prefill hc_writeback (grid = (rows, D/2048), block = 256; requires 16-byte aligned pointers
++// and D % 2048 == 0). Each warp processes one 256-column slice (32 lanes x 8 consecutive elems) and reproduces the exact
++// bit-identical FP32 FMA branch order AND exact scalar 32-lane XOR-butterfly (16,8,4,2,1) + ascending 8-warp PSS order.
++// H and HOUT are intentionally NOT __restrict__ because in-place (s.h, s.h) is passed.
++template <int MODE>
++__device__ __forceinline__ void hc_writeback_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
++                                                 const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
++                                                 const float* __restrict__ Y, const float* __restrict__ WTS, long long RS, int D,
++                                                 int S, int TOPK, int SLOTS, int WORLD) {
++    const int r = blockIdx.x;
++    const int c = blockIdx.y * 8 + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    const int nc = D / 256;
++    const int d0 = c * 256 + lane * 8;
++    __nv_bfloat162 br2[4];
++    qmm_frag::grid_wait();
++    if constexpr (MODE == 4) {
++        float acc[8];
++        const long long base = static_cast<long long>(r) * D + d0;
++        const float4 a0 = *reinterpret_cast<const float4*>(BR + base);
++        const float4 a1 = *reinterpret_cast<const float4*>(BR + base + 4);
++        acc[0] = a0.x; acc[1] = a0.y; acc[2] = a0.z; acc[3] = a0.w;
++        acc[4] = a1.x; acc[5] = a1.y; acc[6] = a1.z; acc[7] = a1.w;
++        for (int k = 1; k < WORLD; ++k) {
++            const float4 b0 = *reinterpret_cast<const float4*>(BR + k * RS + base);
++            const float4 b1 = *reinterpret_cast<const float4*>(BR + k * RS + base + 4);
++            acc[0] = __fadd_rn(acc[0], b0.x); acc[1] = __fadd_rn(acc[1], b0.y);
++            acc[2] = __fadd_rn(acc[2], b0.z); acc[3] = __fadd_rn(acc[3], b0.w);
++            acc[4] = __fadd_rn(acc[4], b1.x); acc[5] = __fadd_rn(acc[5], b1.y);
++            acc[6] = __fadd_rn(acc[6], b1.z); acc[7] = __fadd_rn(acc[7], b1.w);
++        }
++#pragma unroll
++        for (int k = 0; k < 4; ++k) br2[k] = __floats2bfloat162_rn(acc[2 * k], acc[2 * k + 1]);
++    } else if constexpr (MODE == 5) {
++        const uint4 b4 = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(BR) + static_cast<long long>(r) * D + d0);
++        br2[0] = *reinterpret_cast<const __nv_bfloat162*>(&b4.x);
++        br2[1] = *reinterpret_cast<const __nv_bfloat162*>(&b4.y);
++        br2[2] = *reinterpret_cast<const __nv_bfloat162*>(&b4.z);
++        br2[3] = *reinterpret_cast<const __nv_bfloat162*>(&b4.w);
++    } else if constexpr (MODE == 2) {
++        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++        for (int k = 0; k <= TOPK; ++k) {
++            const long long at = static_cast<long long>(r) * SLOTS + k;
++            const float w = __ldg(WTS + at);
++            const float4 y0 = *reinterpret_cast<const float4*>(Y + at * D + d0);
++            const float4 y1 = *reinterpret_cast<const float4*>(Y + at * D + d0 + 4);
++            acc[0] = __fmaf_rn(y0.x, w, acc[0]); acc[1] = __fmaf_rn(y0.y, w, acc[1]);
++            acc[2] = __fmaf_rn(y0.z, w, acc[2]); acc[3] = __fmaf_rn(y0.w, w, acc[3]);
++            acc[4] = __fmaf_rn(y1.x, w, acc[4]); acc[5] = __fmaf_rn(y1.y, w, acc[5]);
++            acc[6] = __fmaf_rn(y1.z, w, acc[6]); acc[7] = __fmaf_rn(y1.w, w, acc[7]);
++        }
++#pragma unroll
++        for (int k = 0; k < 4; ++k) br2[k] = __floats2bfloat162_rn(acc[2 * k], acc[2 * k + 1]);
++    }
++    for (int s = 0; s < S; ++s) {
++        const float inj_s = (MODE != 0) ? bf(INJ[static_cast<long long>(r) * S + s]) : 0.0f;
++        const long long at = (static_cast<long long>(r) * S + s) * D + d0;
++        const uint4 h4 = *reinterpret_cast<const uint4*>(H + at);
++        const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&h4);
++        uint4 hout4;
++        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&hout4);
++        float sq[8];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const float2 hf = __bfloat1622float2(hp[k]);
++            float v0 = hf.x, v1 = hf.y;
++            if constexpr (MODE != 0) {
++                const float2 bf2 = __bfloat1622float2(br2[k]);
++                v0 = rbf(__fmaf_rn(bf2.x, inj_s, v0));
++                v1 = rbf(__fmaf_rn(bf2.y, inj_s, v1));
++                op[k] = __floats2bfloat162_rn(v0, v1);
++            }
++            sq[2 * k] = __fmul_rn(v0, v0);
++            sq[2 * k + 1] = __fmul_rn(v1, v1);
++        }
++        if constexpr (MODE != 0) *reinterpret_cast<uint4*>(HOUT + at) = hout4;
++        // Exact 32-element XOR butterfly (offsets 16, 8, 4, 2, 1) across 4 consecutive lanes (t = lane & 3).
++#pragma unroll
++        for (int e = 0; e < 8; ++e) sq[e] = __fadd_rn(sq[e], __shfl_xor_sync(0xffffffffu, sq[e], 2));
++#pragma unroll
++        for (int e = 0; e < 8; ++e) sq[e] = __fadd_rn(sq[e], __shfl_xor_sync(0xffffffffu, sq[e], 1));
++#pragma unroll
++        for (int e = 0; e < 4; ++e) sq[e] = __fadd_rn(sq[e], sq[e + 4]);
++        sq[0] = __fadd_rn(sq[0], sq[2]);
++        sq[1] = __fadd_rn(sq[1], sq[3]);
++        const float wg = __fadd_rn(sq[0], sq[1]);
++        float total = 0.0f;
++#pragma unroll
++        for (int g = 0; g < 8; ++g) {
++            const float gv = __shfl_sync(0xffffffffu, wg, g * 4);
++            if (lane == 0) total = __fadd_rn(total, gv);
++        }
++        if (lane == 0) PSS[(static_cast<long long>(r) * nc + c) * S + s] = total;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback0_vec(const __nv_bfloat16* H, float* PSS, int D, int S) {
++    hc_writeback_vec<0>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, 0, D, S, 0, 1, 1);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 4) fn_hc_writeback_moe_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
++                                                                          const __nv_bfloat16* INJ, const float* Y,
++                                                                          const float* WTS, int D, int S, int TOPK, int SLOTS) {
++    hc_writeback_vec<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
++                                                                             const float* BR, const __nv_bfloat16* INJ,
++                                                                             long long RS, int D, int S, int WORLD) {
++    hc_writeback_vec<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, RS, D, S, 0, 1, WORLD);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_bf16_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
++                                                                           const __nv_bfloat16* BR, const __nv_bfloat16* INJ,
++                                                                           int D, int S) {
++    hc_writeback_vec<5>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, 0, D, S, 0, 1, 1);
++}
++
+ // Warp-vectorized uint4/float4 hc_writeback<MODE> then fn_hc_normalize in one block a row (c = warp, 8 elems/thread).
+ template <int MODE, int NC, int S>
+ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
+diff --git a/TensorFold/zig/kernels/cuda/nvfp4_experts.cu b/TensorFold/zig/kernels/cuda/nvfp4_experts.cu
+index 02ab967..5f3f062 100644
+--- a/TensorFold/zig/kernels/cuda/nvfp4_experts.cu
++++ b/TensorFold/zig/kernels/cuda/nvfp4_experts.cu
+@@ -358,12 +358,13 @@ using tf_common::mul2;
+ __device__ __forceinline__ void mma_z(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
+ 
+ // Prompt rows, 64 inputs a stage, NT row tiles a warp. FACT: the decode form's sums (per-16 mma from zero, then fma).
+-template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false>
++template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false, bool WEIGHTED = false>
+ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                              const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                              int NB, const int* __restrict__ members, void* __restrict__ out, int N,
+                                              float limit, int cbt, int e, int first, int cnt,
+-                                             const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split) {
++                                             const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split,
++                                             const float* __restrict__ wts = nullptr, int out_slots = 0) {
+   using P = Prompt4<M, RT, WM, WN>;
+   constexpr int STAGES = P::STAGES;
+   extern __shared__ uint4 sm[];
+@@ -506,6 +507,34 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
+         if (v1 && q1 >= split) { q1 -= split; o1 = out_b; }
+         epilogue<EPI, M, TA>(acc, r, o0, N, cb * COLS + 2 * t, q0, q1, v0, false, limit);
+         epilogue<EPI, M, TA>(acc, r, o1, N, cb * COLS + 2 * t, q0, q1, false, v1, limit);
++      } else if constexpr (WEIGHTED) {
++        float* __restrict__ fout = reinterpret_cast<float*>(out);
++        const int col0 = cb * COLS + 2 * t;
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          if (!(h ? v1 : v0)) continue;
++          const int pr = h ? p1 : p0;
++          const float w = __ldg(wts + pr);
++          const size_t row = (size_t)(pr / out_slots) * (size_t)N;
++#pragma unroll
++          for (int j = 0; j < NTW; ++j) {
++            const int col = col0 + 8 * j;
++            const float a0 = acc[0][r][j][2 * h] * w;
++            const float a1 = acc[0][r][j][2 * h + 1] * w;
++            if (col + 1 < N) {
++#if __CUDA_ARCH__ >= 900
++              asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};"
++                           :: "l"(fout + row + col), "f"(a0), "f"(a1)
++                           : "memory");
++#else
++              atomicAdd(fout + row + col, a0);
++              atomicAdd(fout + row + col + 1, a1);
++#endif
++            } else if (col < N) {
++              atomicAdd(fout + row + col, a0);
++            }
++          }
++        }
+       } else {
+         epilogue<EPI, M, TA>(acc, r, out, N, cb * COLS + 2 * t, p0, p1, v0, v1, limit);
+       }
+@@ -513,21 +542,36 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
+   }
+ }
+ 
+-template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false>
++template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false, bool COL_MAJOR = false, bool WEIGHTED = false>
+ __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
+                                             int NB, const int* __restrict__ items, const int* __restrict__ counts,
+                                             const int* __restrict__ members, void* __restrict__ out, int N,
+                                             float limit, int skip, const __nv_bfloat16* __restrict__ X_b,
+-                                            void* __restrict__ out_b, int split) {
++                                            void* __restrict__ out_b, int split,
++                                            const float* __restrict__ wts = nullptr, int out_slots = 0) {
+   static_assert(RT == 4, "the dispatch below spells out 0 .. 4 row tiles");
+-  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
+-  if (it >= __ldg(counts)) return;
++  if constexpr (WEIGHTED) {
++    if (out_slots <= 0) return;
++  }
++  const int nbt = (NB + WN - 1) / WN;
++  int it, cbt;
++  if constexpr (COL_MAJOR) {
++    const int count = __ldg(counts);
++    if (count <= 0) return;
++    cbt = blockIdx.x / count;
++    it = blockIdx.x - cbt * count;
++    if (cbt >= nbt) return;
++  } else {
++    it = blockIdx.x / nbt;
++    cbt = blockIdx.x - it * nbt;
++    if (it >= __ldg(counts)) return;
++  }
+   const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+   if (e == skip) return;  // an expert the family computes itself, left alone as the decode form does
+   const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
+ #define TF_TILES(NT) \
+-  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split)
++  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR, WEIGHTED>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split, wts, out_slots)
+   switch (nt) {
+     case 4: TF_TILES(4); break;
+     case 3: TF_TILES(3); break;
+@@ -596,3 +640,15 @@ TF_NVFP4_PAIR_PROMPT(tf_nvfp4_pair_prompt_down, 1, 3, 8)
+   }
+ TF_NVFP4_FACT(tf_nvfp4_fact_swiglu, 2, 2, 4)
+ TF_NVFP4_FACT(tf_nvfp4_fact_down_f32, 1, 0, 8)
++
++// Column-major L2-resident weighted FP32 reduction directly into row-major s.moe_f32 [rows, N].
++// Keeps in_slots = 0 for pair-indexed X (s.moe_act) while passing out_slots separately for (pair / out_slots) * N.
++extern "C" __global__ void __launch_bounds__(8 * 32) tf_nvfp4_fact_down_f32_weighted(
++    const __nv_bfloat16* __restrict__ X, int x_stride, int in_slots, const uint4* __restrict__ W,
++    const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts,
++    const int* __restrict__ members, const float* __restrict__ wts, void* __restrict__ out, int out_slots,
++    int N, int skip) {
++  tf_nvfp4_experts::prompt_body<1, 0, 4, 1, 8, true, false, true, true>(
++      X, x_stride, in_slots, W, scale, KG, NB, items, counts, members, out, N, 0.0f, skip,
++      nullptr, nullptr, 0, wts, out_slots);
++}
+diff --git a/TensorFold/zig/src/cuda/experts.zig b/TensorFold/zig/src/cuda/experts.zig
+index 5aac3c2..d375564 100644
+--- a/TensorFold/zig/src/cuda/experts.zig
++++ b/TensorFold/zig/src/cuda/experts.zig
+@@ -893,6 +893,7 @@ pub const Nvfp4Experts = struct {
+     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
+     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
+     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
++    fact_down_weighted: ?Function = null, // column-major L2-resident weighted direct s.moe_f32 down
+     warps: usize = 4,
+ 
+     pub const cols = 32; // output columns a block
+@@ -905,6 +906,7 @@ pub const Nvfp4Experts = struct {
+         pub const up_relu2 = "_ZN16tf_nvfp4_experts19nvfp4_expert_kernelILi1ELi1ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
+         pub const prompt = [3][:0]const u8{ "tf_nvfp4_prompt_relu2", "tf_nvfp4_prompt_swiglu", "tf_nvfp4_prompt_down" };
+         pub const fact = [2][:0]const u8{ "tf_nvfp4_fact_swiglu", "tf_nvfp4_fact_down_f32" };
++        pub const fact_down_weighted: [:0]const u8 = "tf_nvfp4_fact_down_f32_weighted";
+         pub const pair_prompt = [2][:0]const u8{ "tf_nvfp4_pair_prompt_swiglu", "tf_nvfp4_pair_prompt_down" };
+     };
+ 
+@@ -960,6 +962,9 @@ pub const Nvfp4Experts = struct {
+             f.* = try mod.function(name);
+             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
+         }
++        const fdw = try mod.function(symbols.fact_down_weighted);
++        try fdw.allowDynamicShared(prompt_layout.promptSmem(1, fact_wn[1]));
++        e.fact_down_weighted = fdw;
+         return e;
+     }
+ 
+@@ -1016,6 +1021,11 @@ pub const Nvfp4Experts = struct {
+ 
+     /// The decode form's sums on the prompt tiles (experts_fact.zig).
+     pub const runFact = @import("experts_fact.zig").runFact;
++    /// Column-major L2-resident weighted FP32 reduction directly into row-major s.moe_f32 (experts_fact.zig).
++    pub const runFactDownWeighted = @import("experts_fact.zig").runFactDownWeighted;
++    pub fn hasFactDownWeighted(e: *const Nvfp4Experts) bool {
++        return e.fact_down_weighted != null;
++    }
+ 
+     /// Bytes of `count` experts' blocks for n outputs from k inputs: [E][n/32][k/32][parts][144] int32.
+     pub fn bytes(count: usize, n: usize, k: usize, parts: usize) usize {
+diff --git a/TensorFold/zig/src/cuda/experts_fact.zig b/TensorFold/zig/src/cuda/experts_fact.zig
+index db78e62..5279af6 100644
+--- a/TensorFold/zig/src/cuda/experts_fact.zig
++++ b/TensorFold/zig/src/cuda/experts_fact.zig
+@@ -31,3 +31,26 @@ pub fn runFact(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer,
+     const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = Nvfp4Experts.promptSmem(if (gate) 2 else 1, wn) };
+     try launch_.launch(e.fact_fns[fi], cfg, s, &a);
+ }
++
++/// Column-major L2-resident weighted FP32 down reduction directly into row-major `out` (s.moe_f32 [rows, dims]).
++/// Keeps `in_slots = 0` for pair-indexed `in.x` (s.moe_act) and passes `out_slots` separately for `(pair / out_slots) * dims`.
++pub fn runFactDownWeighted(e: *const Nvfp4Experts, s: Stream, in: Rows, l: Layer, p: Plan, wts: u64, out: u64, out_slots: usize, items: usize, skip: i32) !void {
++    const f = e.fact_down_weighted orelse return error.EpilogueNotBuilt;
++    if (items < 1 or out_slots == 0) return;
++    const nb = l.dims / Nvfp4Experts.cols;
++    var a: launch_.Args = .{};
++    a.add(in.x);
++    a.add(@as(i32, @intCast(in.stride)));
++    a.add(@as(i32, 0)); // in_slots = 0: pair-indexed s.moe_act
++    a.add(l.down);
++    a.add(l.down_scale);
++    a.add(@as(i32, @intCast(l.width / 32)));
++    a.add(@as(i32, @intCast(nb)));
++    for ([_]u64{ p.items, p.counts, p.members, wts, out }) |v| a.add(v);
++    a.add(@as(i32, @intCast(out_slots)));
++    a.add(@as(i32, @intCast(l.dims)));
++    a.add(skip);
++    const wn = Nvfp4Experts.fact_wn[1];
++    const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = Nvfp4Experts.promptSmem(1, wn) };
++    try launch_.launch(f, cfg, s, &a);
++}
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch.zig b/TensorFold/zig/src/families/flashnext/cuda_batch.zig
+index 0a8ee1d..586a9e3 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch.zig
+@@ -345,10 +345,12 @@ pub fn Pass(comptime Tri: type) type {
+             const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
+             const cuts = try marks.cuts(self, li, fused);
+             if (fused and keep.log != 0) return error.UnexpectedTensor;
+-            const use_wy = fused and n >= 64 and cuts[0].row == 0 and cuts[1].row == 0;
++            const has_cuts = cuts[0].row != 0 or cuts[1].row != 0;
++            const use_wy_cuts = fused and has_cuts and self.hooks.prompt and n >= self.k.forms.fact_rows and h.nv == gdn.nv and g.wy_cuts != null;
++            const use_wy = fused and n >= 64 and (!has_cuts or use_wy_cuts);
+             const wy3_need = ((n + 31) / 32) * h.nv * parts.gdn_wy3_slot_bytes;
+             const wy3_ok = (h.nv <= 16 and n >= 64) or (self.k.sms >= 96 and n >= 256);
+-            const use_wy3 = fused and cuts[0].row == 0 and cuts[1].row == 0 and wy3_ok and wy3_need <= s.cap * s.slots * dims * 4;
++            const use_wy3 = fused and !has_cuts and wy3_ok and wy3_need <= s.cap * s.slots * dims * 4;
+             const use_wy_norm = false; // 2-CTA cluster DSMEM regressed GB10 prefill vs 64-reg fn_gdn_wy + fn_gdn_norm_bf16
+             // Fuse keep.proj[0..cd] + keep.hist into fn_gdn_front_log_keep on CONC_1 MTP (-60 D2D copies/step + repairs gdn_proj->front PDL!).
+             const fuse_front_keep = self.lanes.len == 0 and !fused and keep.log != 0 and
+@@ -392,7 +394,11 @@ pub fn Pass(comptime Tri: type) type {
+             } else if (use_wy) {
+                 const st = self.seq.state[li].ptr;
+                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
+-                try gdn_fused.launchWy(g.wy, self.stream, in, n, s.ys);
++                if (use_wy_cuts) {
++                    try gdn_fused.launchWyCuts(g.wy_cuts.?, self.stream, in, n, s.ys);
++                } else {
++                    try gdn_fused.launchWy(g.wy, self.stream, in, n, s.ys);
++                }
+             } else if (fused) {
+                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
+                 const st = self.seq.state[li].ptr;
+@@ -708,7 +714,11 @@ pub fn Pass(comptime Tri: type) type {
+                     if (self.tri.own) |glue| {
+                         const sx = self.s.side.?;
+                         const owned = &native.experts;
+-                        const ptile: usize = self.k.fp8.promptTileFor(n);
++                        const ptile: usize = switch (owned.format) {
++                            .fp8g => self.k.fp8.promptTileFor(n),
++                            .nvfp4 => @import("cuda_nvfp4_tile.zig").size(self.k, n),
++                            else => unreachable,
++                        };
+                         const use_ep_fused = self.k.router.hasEp();
+                         try sx.fork.record(self.stream);
+                         try sx.stream.wait(sx.fork);
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig b/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 1f1f61d..8f61910 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -23,6 +23,7 @@ pub const Gdn = struct {
+     fused: cuda.Function,
+     /// Chunked WY Tensor-Core GDN prefill (2 CTAs/head, 49,152 B SMEM, BF16 ys_out).
+     wy: cuda.Function,
++    wy_cuts: ?cuda.Function = null, // cut-aware WY Tensor-Core GDN prefill (full heads, handles unaligned snapshot cuts)
+     /// Chunked WY Tensor-Core GDN prefill + 2-CTA Cluster DSMEM fused gated RMSNorm (0 ys_out roundtrip).
+     wy_norm: cuda.Function,
+     /// 3-stage parallel WY GDN prefill (TP2/TP4 high-SM utilization + fused gated RMSNorm).
+@@ -55,10 +56,11 @@ pub const Gdn = struct {
+ 
+     fn load(m: cuda.Module, comptime suffix: [:0]const u8) !Gdn {
+         var g: Gdn = undefined;
++        g.wy_cuts = null;
+         g.wy3_recur_c2 = null;
+         g.norm_bf16_shift = null;
+         inline for (@typeInfo(Gdn).@"struct".field_names) |name| {
+-            if (comptime std.mem.eql(u8, name, "wy3_recur_c2") or std.mem.eql(u8, name, "norm_bf16_shift")) continue;
++            if (comptime std.mem.eql(u8, name, "wy_cuts") or std.mem.eql(u8, name, "wy3_recur_c2") or std.mem.eql(u8, name, "norm_bf16_shift")) continue;
+             @field(g, name) = try m.function(symbol(name, suffix));
+         }
+         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
+@@ -75,6 +77,10 @@ pub const Gdn = struct {
+             } else |_| {}
+         }
+         if (comptime std.mem.eql(u8, suffix, "")) {
++            if (m.function("fn_gdn_wy_cuts")) |f| {
++                try f.allowDynamicShared(gdn_wy_smem);
++                g.wy_cuts = f;
++            } else |_| {}
+             g.norm_bf16_shift = m.function("fn_gdn_norm_bf16_shift") catch null;
+         }
+         return g;
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_batch_side.zig b/TensorFold/zig/src/families/flashnext/cuda_batch_side.zig
+index 7f9dcd6..5d88a8e 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -26,6 +26,7 @@ pub const Side = struct {
+     }
+ 
+     pub fn deinit(x: *Side) void {
++        x.stream.synchronize() catch {};
+         x.join.deinit();
+         x.fork.deinit();
+         x.stream.deinit();
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_gdn_fused.zig b/TensorFold/zig/src/families/flashnext/cuda_gdn_fused.zig
+index b3fa222..aba156f 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -44,6 +44,19 @@ pub fn launchWy(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, ys:
+     try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv, .y = 2 }, .block = .{ .x = 256 }, .shared = parts.gdn_wy_smem }, stream, &a);
+ }
+ 
++/// Cut-aware chunked WY Tensor-Core GDN prefill supporting up to two arbitrary (including unaligned) snapshot cuts.
++pub fn launchWyCuts(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, ys: u64) !void {
++    var a: cuda.Args = .{};
++    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, in.state, in.state_out }) |v| a.add(v);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(ys);
++    for (in.cuts) |c| {
++        a.add(@as(c_int, @intCast(c.row)));
++        a.add(c.state);
++    }
++    try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv, .y = 2 }, .block = .{ .x = 256 }, .shared = parts.gdn_wy_smem }, stream, &a);
++}
++
+ /// Chunked WY Tensor-Core GDN prefill + 2-CTA Cluster DSMEM fused gated RMSNorm (eliminates ys_out + norm_bf16).
+ pub fn launchWyNorm(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u64) !void {
+     var a: cuda.Args = .{};
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_glue.zig b/TensorFold/zig/src/families/flashnext/cuda_glue.zig
+index d747f2a..11c9745 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_glue.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_glue.zig
+@@ -53,6 +53,11 @@ const Fns = struct {
+     wb_moe: cuda.Function,
+     wb_slices: cuda.Function,
+     wb_bf16: cuda.Function,
++    // vectorized uint4/float4 prefill writebacks (grid=(rows, dims/2048), bit-identical HOUT and PSS)
++    wb0_vec: cuda.Function,
++    wb_moe_vec: cuda.Function,
++    wb_slices_vec: cuda.Function,
++    wb_bf16_vec: cuda.Function,
+     // each writeback with fn_hc_normalize in one block a row (2048 columns, 4 streams): the same bits
+     wbn0: cuda.Function,
+     wbn_moe: cuda.Function,
+@@ -199,6 +204,10 @@ pub const Glue = struct {
+             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
+             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
+             .wb_bf16 = try g.hc.function("fn_hc_writeback_bf16"),
++            .wb0_vec = try g.hc.function("fn_hc_writeback0_vec"),
++            .wb_moe_vec = try g.hc.function("fn_hc_writeback_moe_vec"),
++            .wb_slices_vec = try g.hc.function("fn_hc_writeback_slices_vec"),
++            .wb_bf16_vec = try g.hc.function("fn_hc_writeback_bf16_vec"),
+             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
+             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
+             .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
+@@ -830,32 +839,41 @@ pub const Glue = struct {
+         }
+     }
+ 
+-    /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices.
++    /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices; 5: bf16 branch.
+     pub fn hcWriteback(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
+         if (dims % 256 != 0 or streams > 8) return error.RowShape;
+         var a: cuda.Args = .{};
+-        const grid: [3]usize = .{ rows, dims / 256, 1 };
++        const aligned_h = (h & 15) == 0 and (mode == 0 or (hout & 15) == 0);
++        const aligned_src = switch (mode) {
++            0 => true,
++            2 => (y & 15) == 0,
++            4 => (branch & 15) == 0 and (world <= 1 or (rs & 3) == 0),
++            5 => (branch & 15) == 0,
++            else => false,
++        };
++        const use_vec = dims % 2048 == 0 and aligned_h and aligned_src;
++        const grid: [3]usize = if (use_vec) .{ rows, dims / 2048, 1 } else .{ rows, dims / 256, 1 };
+         switch (mode) {
+             0 => {
+                 ptrs(&a, &.{ h, pss });
+                 ints(&a, &.{ dims, streams });
+-                try go(g.f.wb0, s, grid, 256, 0, &a);
++                try go(if (use_vec) g.f.wb0_vec else g.f.wb0, s, grid, 256, 0, &a);
+             },
+             2 => {
+                 ptrs(&a, &.{ h, hout, pss, inj, y, wts });
+                 ints(&a, &.{ dims, streams, topk, slots });
+-                try go(g.f.wb_moe, s, grid, 256, 0, &a);
++                try go(if (use_vec) g.f.wb_moe_vec else g.f.wb_moe, s, grid, 256, 0, &a);
+             },
+             4 => {
+                 ptrs(&a, &.{ h, hout, pss, branch, inj });
+                 a.add(@as(i64, @intCast(rs)));
+                 ints(&a, &.{ dims, streams, world });
+-                try go(g.f.wb_slices, s, grid, 256, 0, &a);
++                try go(if (use_vec) g.f.wb_slices_vec else g.f.wb_slices, s, grid, 256, 0, &a);
+             },
+             5 => {
+                 ptrs(&a, &.{ h, hout, pss, branch, inj });
+                 ints(&a, &.{ dims, streams });
+-                try go(g.f.wb_bf16, s, grid, 256, 0, &a);
++                try go(if (use_vec) g.f.wb_bf16_vec else g.f.wb_bf16, s, grid, 256, 0, &a);
+             },
+             else => return error.RowShape,
+         }
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig b/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig
+index 9c87505..d338820 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -1,4 +1,5 @@
+ //! The MoE pass's native experts: NVFP4 or block-FP8 pairs (whole experts a rank at --tp), shared on rank 0, rank sum.
++const std = @import("std");
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+ const mixed = @import("cuda_mixed_experts.zig");
+@@ -29,11 +30,30 @@ pub fn earlySideFork(self: anytype, native: *const mixed.Owned, n: usize) !bool
+     return true;
+ }
+ 
+-/// Whether prefill MoE can overlap routerMany + topkMany + routeEp on s.side.stream behind shared_gu_swiglu + quantK128.
++/// TF_FLASHNEXT_NVFP4_DIRECT=0 forces exact ordered FP32 s.y accumulation on NVFP4 prefill (default 1: col-major direct s.moe_f32).
++pub fn nvfp4DirectOn() bool {
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_NVFP4_DIRECT", true) catch true;
++}
++
++/// Strict Red1 X1 guardrail: NVFP4 direct s.moe_f32 prefill activates ONLY on true prompt passes (never wide verify windows).
++pub fn isNvfp4Direct(self: anytype, native: *const mixed.Owned, n: usize) bool {
++    return native.experts.format == .nvfp4 and
++        native.world == 1 and
++        self.hooks.prompt and
++        nvfp4_tile.size(self.k, n) != 16 and
++        nvfp4DirectOn() and
++        self.k.nvfp4.hasFactDownWeighted();
++}
++
++/// Whether prefill MoE can overlap routerMany + topkMany + routeEp on s.side.stream behind shared_gu_swiglu (+ quantK128 for fp8g).
+ pub fn canPrefillSideRoute(self: anytype, native: *const mixed.Owned, n: usize, keep_ids: u64, keep_wts: u64) bool {
+-    if (native.tfq5 != null or native.tfq3 != null or native.experts.format != .fp8g) return false;
++    if (native.tfq5 != null or native.tfq3 != null) return false;
+     if (keep_ids != 0 or keep_wts != 0 or self.s.side == null) return false;
+-    return if (native.world != 1) (n >= 256 or self.hooks.prompt) else (nvfp4_tile.size(self.k, n) != 16);
++    return switch (native.experts.format) {
++        .fp8g => if (native.world != 1) (n >= 256 or self.hooks.prompt) else (nvfp4_tile.size(self.k, n) != 16),
++        .nvfp4 => isNvfp4Direct(self, native, n),
++        else => false,
++    };
+ }
+ 
+ /// Whether decode MoE can fuse topk + small EP plan (+ optional clear_buf) in 1 launch (eliminates 40 launches/step!).
+@@ -127,17 +147,60 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs:
+     const skip: i32 = @intCast(owned.count);
+     const use_ep_fused = native.world != 1 and self.k.router.hasEp();
+     const picks = if (native.world == 1 or use_ep_fused) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
+-    // .fp8g uses direct weighted s.moe_f32 accumulation on prompt (n>=64) and TP2/TP4 decode (feeds fused IPC AR),
+-    // while keeping TP1 (GB10) decode on zero-atomic s.y + shared.fork (avoids LPDDR5X L2 atomicAdd contention + memsets).
+-    const fp8_direct = owned.format == .fp8g and (native.world != 1 or nvfp4_tile.size(self.k, n) != 16);
+-    const side = if (fp8_direct) null else if (side_forked) self.s.side else try shared.fork(self, native, n);
+-    if (!fp8_direct and zs.clearsY(native.world, native.rank)) {
++    // .fp8g uses direct weighted s.moe_f32 accumulation on prompt (n>=64) and TP2/TP4 decode (feeds fused IPC AR);
++    // .nvfp4 uses column-major L2-resident direct s.moe_f32 strictly on world==1 true prompt passes (Red1 X1).
++    const nvfp4_direct = isNvfp4Direct(self, native, n);
++    const direct_moe_f32 = (owned.format == .fp8g and (native.world != 1 or nvfp4_tile.size(self.k, n) != 16)) or nvfp4_direct;
++    const side = if (direct_moe_f32) null else if (side_forked) self.s.side else try shared.fork(self, native, n);
++    if (!direct_moe_f32 and zs.clearsY(native.world, native.rank)) {
+         const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
+         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
+     }
+     switch (owned.format) {
+         .nvfp4 => {
+             const pt = nvfp4_tile.size(self.k, n);
++            if (nvfp4_direct) {
++                std.debug.assert(pt != 16);
++                const shared_split = @import("cuda_shared_split.zig");
++                const do_shared = native.split_shared or native.rank == 0;
++                if (routed_on_side) {
++                    // Red1-Neon s.wts guardrail: overlap ONLY runGu (reads s.mixed only), wait(sx.join), then runDownWeighted (reads s.wts).
++                    var shared_from_q = false;
++                    if (do_shared) {
++                        shared_from_q = try shared_split.runGu(self, native, n, false);
++                    }
++                    if (self.s.side) |sx| try self.stream.wait(sx.join);
++                    if (do_shared) {
++                        try shared_split.runDownWeighted(self, native, n, shared_from_q);
++                    } else {
++                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, n * dims * 4, self.stream.handle), "cuMemsetD8Async");
++                    }
++                } else {
++                    if (self.s.side) |sx| {
++                        try sx.fork.record(self.stream);
++                        try sx.stream.wait(sx.fork);
++                        if (self.k.router.hasEp()) try self.k.router.routeEp(sx.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(sx.stream, picks, pairs, e, pt, plan);
++                        try sx.join.record(sx.stream);
++                    }
++                    if (do_shared) {
++                        try shared_split.runOutWeighted(self, native, n, false);
++                    } else {
++                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, n * dims * 4, self.stream.handle), "cuMemsetD8Async");
++                    }
++                    if (self.s.side) |sx| {
++                        try self.stream.wait(sx.join);
++                    } else if (self.k.router.hasEp()) {
++                        try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan);
++                    } else {
++                        try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
++                    }
++                }
++                const items = cuda.grouped.maxItems(pairs, e, pt);
++                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
++                try self.k.nvfp4.runFactDownWeighted(self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.wts, s.moe_f32, s.slots, items, skip);
++                self.pending_f32 = true;
++                return;
++            }
+             if (use_ep_fused) try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+             const items = cuda.grouped.maxItems(pairs, e, pt);
+             try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_split_lane.zig b/TensorFold/zig/src/families/flashnext/cuda_split_lane.zig
+index 40fadb0..b529bad 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_split_lane.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_split_lane.zig
+@@ -20,6 +20,21 @@ fn outOpt(self: anytype, x: u64, xs: u64, lw: *const Layer, reuse_quant: bool) !
+     const s = self.s;
+     const n = self.rows;
+     const cut = lw.dense_cut orelse {
++        // Single-rank (world == 1) prompt out_proj/o_proj: round once to BF16 straight into s.branch (MODE=5),
++        // bit-identical to .f32 -> MODE=4 (sl.count == 1) while saving 2x branch DRAM traffic (strict Red1 X1 gate).
++        if (comptime @hasField(@TypeOf(self.*), "out_bf16") and @hasField(@TypeOf(self.*), "hooks")) {
++            if (self.m.collective == null and self.hooks.prompt and n >= self.k.forms.fact_rows and s.branch != 0) {
++                if (lw.out.native) |native| {
++                    if (reuse_quant) {
++                        try self.k.nativeMatmulReuse(self.stream, x, lw.out.k, n, native, s.branch, s.native_part, .bf16);
++                    } else {
++                        try self.k.nativeMatmul(self.stream, x, lw.out.k, n, native, s.branch, s.native_part, .bf16);
++                    }
++                    self.out_bf16 = true;
++                    return 1;
++                }
++            }
++        }
+         if (reuse_quant) {
+             if (lw.out.native) |native| {
+                 try self.k.nativeMatmulReuse(self.stream, x, lw.out.k, n, native, s.part, s.native_part, .f32);
+diff --git a/TensorFold/zig/src/platform/environment.zig b/TensorFold/zig/src/platform/environment.zig
+index 3dd7bf2..7a949c0 100644
+--- a/TensorFold/zig/src/platform/environment.zig
++++ b/TensorFold/zig/src/platform/environment.zig
+@@ -300,6 +300,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_W2_G1", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 2 G1 DFlash2 shared pricing, device-lane taps, bucketed row snapping, and block=8 head pruning; default 1)" },
++    .{ .name = "TF_FLASHNEXT_NVFP4_DIRECT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 2 G2 column-major L2-resident direct s.moe_f32 NVFP4 prefill; 0 falls back to exact ordered s.y; default 1)" },
+     .{ .name = "TF_FLASHNEXT_DENSE_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_HC_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default follows TF_FLASHNEXT_DENSE_FP8)" },
+     .{ .name = "TF_FLASHNEXT_HEAD_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+diff --git a/TensorFold/zig/src/platform/environment_flashnext_test.zig b/TensorFold/zig/src/platform/environment_flashnext_test.zig
+index 022eabf..8d8966b 100644
+--- a/TensorFold/zig/src/platform/environment_flashnext_test.zig
++++ b/TensorFold/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 68 settings: 43 switches, 15 integers, 4 reals, 6 structured" {
++test "Flash Next strict env: the table holds all 69 settings: 44 switches, 15 integers, 4 reals, 6 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 43, 15, 4, 6 }, counts);
++    try t.expectEqual([4]usize{ 44, 15, 4, 6 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {
+-- 
+2.43.0
+

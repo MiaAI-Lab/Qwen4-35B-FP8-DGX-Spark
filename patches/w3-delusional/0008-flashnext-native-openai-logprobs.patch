@@ -1,0 +1,399 @@
+From 537a0477e68924dfa332fabadb7784cc14ff29e3 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Mon, 7 Dec 2026 04:09:45 +0500
+Subject: [PATCH 8/8] feat(flashnext): wire native OpenAI logprobs /
+ top_logprobs (with --drafter forwarding)
+
+Enable capabilities.logprobs on families/flashnext (both plain/MTP and external
+--drafter DFlash2 backends) so verify_quality_parity.py --require-logprobs can
+measure exact KL divergence and top-1 agreement:
+- cuda_lanes.zig: track Lane.first_token across firstFn/firstMaskedFn, add
+  bf16BytesRow() (zero-copy aligned LE wrapper around lanes.logprob.bf16Row),
+  implement and expose .first_row = firstRowFn, and populate out[wi].rows[0]
+  on plain (non-drafted) verifyFn when requested.
+- cuda_lanes_verify.zig: detect any_logprobs (out[wi].rows.len > 0). When false,
+  behavior is 100% unchanged (0% overhead, head_reduce and device_lanes intact).
+  When true, force head_reduce=0 (keep copy_lane_logits untouched), synchronize
+  stream after draws, download raw unmasked BF16 logits from self.logits / d.logits,
+  and compute lanes.logprob.bf16Row for every requested row.
+- native/cuda_drafted.zig: set h.drafted.first_rows = loaded.backend.vtable.first_row != null
+  so DFlash2-wrapped backends preserve OpenAI logprobs without exposing false offers.
+---
+ .../zig/src/families/flashnext/cuda_lanes.zig | 79 ++++++++++++++++-
+ .../families/flashnext/cuda_lanes_verify.zig  | 43 ++++++++-
+ .../flashnext/cuda_lanes_verify_test.zig      | 62 +++++++++++++
+ TensorFold/zig/src/native/cuda_drafted.zig    | 88 +++++++++++++++++++
+ 4 files changed, 268 insertions(+), 4 deletions(-)
+
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_lanes.zig b/TensorFold/zig/src/families/flashnext/cuda_lanes.zig
+index 480e6c4..9a7bdd4 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_lanes.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_lanes.zig
+@@ -144,6 +144,8 @@ pub fn Namespace(comptime Tri: type) type {
+             /// Kept states its current prompt chunk fills on the way, until the cache takes them
+             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
+             taps: ?cuda.DeviceBuffer = null, // an external drafter's tap ring (cuda_lanes_taps.zig)
++            /// First drawn token from the prompt's last row, used by `firstRowFn` when OpenAI `logprobs` is requested.
++            first_token: u32 = 0,
+         };
+ 
+         const Parts = @import("cuda_lane_parts.zig").Parts;
+@@ -223,6 +225,7 @@ pub fn Namespace(comptime Tri: type) type {
+                     .tree = treeFn,
+                     .probabilities = probabilitiesFn,
+                     .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,
++                    .first_row = firstRowFn,
+                     .first_masked = firstMaskedFn,
+                     .prepare_features = lane_taps.prepare,
+                     .features = lane_taps.features,
+@@ -428,11 +431,38 @@ pub fn Namespace(comptime Tri: type) type {
+             if (of(ptr).lanes.getPtr(s)) |l| if (l.filled) |at| s.keepInterruptedPrefill(@intCast(at));
+         }
+ 
++        /// Build a `lanes.logprob.Row` from raw unmasked little-endian BF16 logit bytes (zero-copy when 2-byte aligned on LE).
++        pub fn bf16BytesRow(gpa: std.mem.Allocator, raw: []const u8, pick: u32, count: u8) !lanes.logprob.Row {
++            if (raw.len < 2 or raw.len % 2 != 0) return error.UnexpectedTensor;
++            const vocab = raw.len / 2;
++            if (pick >= vocab) return error.UnexpectedTensor;
++            if (comptime @import("builtin").cpu.arch.endian() == .little) {
++                if (@intFromPtr(raw.ptr) % @alignOf(u16) == 0) {
++                    const aligned: []align(@alignOf(u16)) const u8 = @alignCast(raw);
++                    return lanes.logprob.bf16Row(std.mem.bytesAsSlice(u16, aligned), pick, count);
++                }
++            }
++            const row = try gpa.alloc(u16, vocab);
++            defer gpa.free(row);
++            for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
++            return lanes.logprob.bf16Row(row, pick, count);
++        }
++
+         fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+             const self = of(ptr);
+             const l = try self.lane(s);
+             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
+-            return self.take(try self.tokenAt(&l.seq, s, position, &.{}));
++            const tok = try self.tokenAt(&l.seq, s, position, &.{});
++            l.first_token = tok;
++            return self.take(tok);
++        }
++
++        /// The first token's raw unmasked logprob row from the prompt's last row (called only when `s.logprobs != null`).
++        fn firstRowFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!lanes.logprob.Row {
++            const self = of(ptr);
++            const l = try self.lane(s);
++            if (l.filled != null) return error.PositionMismatch;
++            return bf16BytesRow(self.gpa, l.seq.logits[0 .. prompt.vocabulary * 2], l.first_token, s.logprobs orelse 0);
+         }
+ 
+         /// The first token drawn among `mask`'s allowed tokens (structured output), from the prompt's last row.
+@@ -440,7 +470,9 @@ pub fn Namespace(comptime Tri: type) type {
+             const self = of(ptr);
+             const l = try self.lane(s);
+             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
+-            return self.take(try self.tokenAt(&l.seq, s, position, mask));
++            const tok = try self.tokenAt(&l.seq, s, position, mask);
++            l.first_token = tok;
++            return self.take(tok);
+         }
+ 
+         fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
+@@ -508,7 +540,13 @@ pub fn Namespace(comptime Tri: type) type {
+                 const n = @min(round_streams, plain - at);
+                 if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
+             }
+-            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
++            for (seqs[0..plain], at_window[0..plain]) |q, wi| {
++                const tok = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
++                out[wi].sampled[0] = tok;
++                if (out[wi].rows.len > 0) {
++                    out[wi].rows[0] = try bf16BytesRow(self.gpa, q.logits[0 .. prompt.vocabulary * 2], tok, windows[wi].stream.logprobs orelse 0);
++                }
++            }
+         }
+ 
+         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
+@@ -606,6 +644,41 @@ pub fn Namespace(comptime Tri: type) type {
+             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
+         }
+ 
++        test "flashnext logprobs: backend advertises first_row and bf16BytesRow matches oracle (aligned, unaligned, ties, forced)" {
++            var self: Cuda = undefined;
++            self.head = null;
++            self.ranks = null;
++            try std.testing.expect(self.backend().vtable.first_row != null);
++            self.ranks = @ptrFromInt(16);
++            try std.testing.expect(self.backend().vtable.first_row != null);
++
++            var words: [40]u16 = undefined;
++            for (&words, 0..) |*w, i| w.* = @intCast(@as(u32, @bitCast(@as(f32, @floatFromInt(i % 7)))) >> 16);
++            var raw_buf: [81]u8 = undefined;
++            for (words, 0..) |w, i| std.mem.writeInt(u16, raw_buf[2 * i ..][0..2], w, .little);
++            const want = lanes.logprob.bf16Row(&words, 6, 5);
++            const got_aligned = try bf16BytesRow(std.testing.allocator, raw_buf[0..80], 6, 5);
++            try std.testing.expectEqual(want.token, got_aligned.token);
++            try std.testing.expectEqual(want.logprob, got_aligned.logprob);
++            try std.testing.expectEqual(@as(u8, 5), got_aligned.count);
++            try std.testing.expectEqualSlices(u32, want.ids[0..5], got_aligned.ids[0..5]);
++            try std.testing.expectEqualSlices(f32, want.logprobs[0..5], got_aligned.logprobs[0..5]);
++
++            // Unaligned odd-byte slice forces LE fallback path.
++            for (words, 0..) |w, i| std.mem.writeInt(u16, raw_buf[1 + 2 * i ..][0..2], w, .little);
++            const got_unaligned = try bf16BytesRow(std.testing.allocator, raw_buf[1..81], 6, 20);
++            try std.testing.expectEqual(@as(u8, 20), got_unaligned.count);
++            try std.testing.expectEqual(@as(u32, 6), got_unaligned.ids[0]);
++            try std.testing.expectEqual(@as(u32, 13), got_unaligned.ids[1]); // tie -> lower id
++            try std.testing.expectEqual(want.logprob, got_unaligned.logprob);
++
++            // Forced/grammar-masked token outside top_logprobs still receives exact raw logprob when passed as pick.
++            const got_low = try bf16BytesRow(std.testing.allocator, raw_buf[1..81], 0, 3);
++            try std.testing.expectEqual(@as(u32, 0), got_low.token);
++            try std.testing.expect(std.math.isFinite(got_low.logprob) and got_low.logprob < got_low.logprobs[0]);
++            try std.testing.expectError(error.UnexpectedTensor, bf16BytesRow(std.testing.allocator, raw_buf[1..81], 40, 1));
++        }
++
+         test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {
+             const env = @import("sys").env;
+             // every driver entry point undefined: the refusal must come before the first call
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_lanes_verify.zig b/TensorFold/zig/src/families/flashnext/cuda_lanes_verify.zig
+index 7712dc4..c01bbb5 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_lanes_verify.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_lanes_verify.zig
+@@ -1,4 +1,5 @@
+ //! A round's drafted windows grouped into shared verify passes (cuda_lanes.zig's verifyFn).
++const std = @import("std");
+ const lanes = @import("lanes");
+ const prompt = @import("cuda_prompt.zig");
+ const mtp = @import("cuda_mtp.zig");
+@@ -49,8 +50,16 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
+                 }
+             }
+         }
++        var any_logprobs = false;
++        for (drafted[at..][0..n]) |wi| {
++            if (out[wi].rows.len > 0) {
++                any_logprobs = true;
++                break;
++            }
++        }
+         // Distributed sharded lm_head local argmax / top-K on TP2/TP4 when SHARD_HEAD=1 (CONC_1, CONC_N, and mixed greedy+sampled!).
+-        const head_reduce: u8 = if (self.ranks != null and sharded_head and all_batched)
++        // Disabled strictly when a window requests logprobs so full unmasked BF16 logits stay available (0% overhead when false).
++        const head_reduce: u8 = if (self.ranks != null and sharded_head and all_batched and !any_logprobs)
+             (if (any_sampled and k >= 1 and k <= 64) @as(u8, @intCast(k + 1)) else if (any_greedy) 1 else 0)
+         else
+             0;
+@@ -107,6 +116,38 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
+                 try self.ranks.?.verifyManyReduceFinish(h);
+             }
+         }
++        // Populate raw unmasked OpenAI logprobs strictly for windows that asked (`out[wi].rows.len > 0`).
++        // Fast path (`!any_logprobs`) executes zero synchronization and zero DtoH copies, leaving `device_lanes` intact.
++        if (any_logprobs) {
++            if (comptime @hasField(@TypeOf(self.*), "stream") and @hasField(@TypeOf(self.*), "gpa")) {
++                const vocab = prompt.vocabulary;
++                const shared_pass = n > 1 and cap > 1;
++                try self.stream.synchronize();
++                var row0: usize = 0;
++                for (drafted[at..][0..n], ds[0..n]) |wi, d| {
++                    const wr = wins[wi].rows();
++                    defer row0 += wr;
++                    if (out[wi].rows.len == 0) continue;
++                    const take_rows = @min(out[wi].rows.len, wr);
++                    const need_u16 = take_rows * vocab;
++                    const temp = d.host.len < need_u16;
++                    const host_u16 = if (temp) try self.gpa.alloc(u16, need_u16) else d.host[0..need_u16];
++                    defer if (temp) self.gpa.free(host_u16);
++                    const src_ptr: u64 = if (shared_pass) self.logits.ptr + row0 * vocab * 2 else d.logits.ptr;
++                    const dst_bytes = std.mem.sliceAsBytes(host_u16);
++                    try self.stream.d.check(self.stream.d.api.cuMemcpyDtoH_v2(dst_bytes.ptr, src_ptr, dst_bytes.len), "cuMemcpyDtoH");
++                    if (comptime @import("builtin").cpu.arch.endian() != .little) {
++                        for (host_u16) |*w| w.* = std.mem.littleToNative(u16, w.*);
++                    }
++                    const top_n = wins[wi].stream.logprobs orelse 0;
++                    for (0..take_rows) |r| {
++                        const pick = out[wi].sampled[r];
++                        if (pick >= vocab) return error.UnexpectedTensor;
++                        out[wi].rows[r] = lanes.logprob.bf16Row(host_u16[r * vocab ..][0..vocab], pick, top_n);
++                    }
++                }
++            }
++        }
+         at += n;
+     }
+ }
+diff --git a/TensorFold/zig/src/families/flashnext/cuda_lanes_verify_test.zig b/TensorFold/zig/src/families/flashnext/cuda_lanes_verify_test.zig
+index 075a511..51968ef 100644
+--- a/TensorFold/zig/src/families/flashnext/cuda_lanes_verify_test.zig
++++ b/TensorFold/zig/src/families/flashnext/cuda_lanes_verify_test.zig
+@@ -99,3 +99,65 @@ test "shared verify dispatch: at TP=2 a group goes to the ranks, a lone window a
+     try t.expectEqualSlices(usize, &.{3}, o.log.calls[0..o.log.n]);
+     try t.expectEqual(@as(usize, 1), o.log.draw_groups);
+ }
++
++test "logprobs gating: leaves copy_lane_logits=false and head_reduce active when off, forces head_reduce=0 when requested" {
++    const RecOwner = struct {
++        const Lane = struct { seq: prompt.Seq = undefined, draft: ?mtp.Draft = @as(mtp.Draft, undefined) };
++        const Ranks = struct {
++            last_copy: bool = true,
++            last_reduce: u8 = 0xff,
++            pub fn verifyManyReduce(r: *Ranks, comptime Tri: type, _: Tri, _: []const *prompt.Seq, _: []const *mtp.Draft, _: []const []const u32, _: u64, copy_lane: bool, head_reduce: u8) !void {
++                r.last_copy = copy_lane;
++                r.last_reduce = head_reduce;
++            }
++        };
++        const HeadStub = struct { draw_batch: struct { on: bool } = .{ .on = true } };
++        const Ops = struct {
++            h: *const HeadStub,
++            pub fn verify(_: Ops, _: *prompt.Seq, _: *mtp.Draft, _: []const u32) !void {}
++            pub fn verifyManyMode(_: Ops, _: []const *prompt.Seq, _: []const *mtp.Draft, _: []const []const u32, _: u64, _: bool) !void {}
++            pub fn drawsMany(_: Ops, _: u64, _: []const *mtp.Draft, _: []const ?mtp.Sampling, _: []const []const u32, _: []const []u32) !void {}
++            pub fn drawsManyReduced(_: Ops, _: u64, _: []const *mtp.Draft, _: []const ?mtp.Sampling, _: []const []const u32, _: []const []u32) !void {}
++            pub fn draws(_: Ops, _: *mtp.Draft, _: anytype, _: []const u32, _: []u32) !void {}
++        };
++        head_stub: HeadStub = .{},
++        engine: struct { head_q: struct { n: usize } } = .{ .head_q = .{ .n = 124160 } },
++        lanes_: [2]Lane = .{ .{}, .{} },
++        streams: [2]lanes.Stream = undefined,
++        ranks: ?*Ranks = null,
++        logits: struct { ptr: u64 = 0x1000 } = .{},
++        pub fn lane(o: *@This(), s: *lanes.Stream) !*Lane {
++            for (&o.streams, 0..) |*x, i| if (x == s) return &o.lanes_[i];
++            return error.UnknownStream;
++        }
++        pub fn tri(_: *@This()) u8 {
++            return 0;
++        }
++        pub fn ops(o: *@This()) Ops {
++            return .{ .h = &o.head_stub };
++        }
++    };
++    var rk: RecOwner.Ranks = .{};
++    var o: RecOwner = .{ .ranks = &rk };
++    var wins: [2]be.Window = undefined;
++    var out: [2]be.Verified = undefined;
++    var sampled: [2][mtp.max_rows]u32 = undefined;
++    var row_ids: [2][mtp.max_rows]u32 = .{ @splat(1), @splat(1) };
++    const drafted = [_]usize{ 0, 1 };
++    for (0..2) |i| {
++        o.streams[i].sampling = null;
++        o.streams[i].logprobs = null;
++        wins[i] = .{ .stream = &o.streams[i], .pending = 0, .held = 1, .tokens = &.{}, .parents = null, .positions = &.{} };
++        out[i] = .{ .sampled = &sampled[i], .drafts = &.{} };
++    }
++    try verify.windows(&o, &wins, &out, &drafted, &row_ids, 64);
++    try t.expectEqual(false, rk.last_copy);
++    try t.expectEqual(@as(u8, 1), rk.last_reduce);
++
++    var lp_rows: [2]lanes.logprob.Row = undefined;
++    o.streams[1].logprobs = 5;
++    out[1].rows = &lp_rows;
++    try verify.windows(&o, &wins, &out, &drafted, &row_ids, 64);
++    try t.expectEqual(false, rk.last_copy); // device_lanes / batched fast path preserved
++    try t.expectEqual(@as(u8, 0), rk.last_reduce); // full logits retained for logprobs
++}
+diff --git a/TensorFold/zig/src/native/cuda_drafted.zig b/TensorFold/zig/src/native/cuda_drafted.zig
+index 4919af8..c8c6ba1 100644
+--- a/TensorFold/zig/src/native/cuda_drafted.zig
++++ b/TensorFold/zig/src/native/cuda_drafted.zig
+@@ -90,6 +90,7 @@ pub fn wrap(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, loaded:
+         problem.* = try std.fmt.allocPrint(a, "the drafter {s} cannot attach to this model ({s})", .{ dir, @errorName(e) });
+         return null;
+     };
++    h.drafted.first_rows = loaded.backend.vtable.first_row != null;
+     drafted_initialized = true;
+     s.source = .{ .kind = opened.drafter.kind, .name = o.drafter_name orelse dir };
+     s.backend = h.drafted.backend();
+@@ -154,3 +155,90 @@ test "--mtp-drafts 0 reaches drafter selection so an MTP refusal does not suppre
+     try std.testing.expect(called);
+     try std.testing.expect(served.held == null);
+ }
++
++test "--drafter: preserves target first_row (OpenAI logprobs) iff the target backend implements it" {
++    const Dummy = struct {
++        fn prefill(_: *anyopaque, _: *lanes.Stream) anyerror!void {}
++        fn first(_: *anyopaque, _: *lanes.Stream, _: u64) anyerror!u64 {
++            return 0;
++        }
++        fn queue(_: *anyopaque, _: *lanes.Stream, _: lanes.backend.Feed, _: u64) anyerror!u64 {
++            return 0;
++        }
++        fn read(_: *anyopaque, _: u64) anyerror!u32 {
++            return 0;
++        }
++        fn verify(_: *anyopaque, _: []const lanes.backend.Window, _: []lanes.backend.Verified) anyerror!void {}
++        fn keep(_: *anyopaque, _: []const lanes.backend.Window, _: []const []const u32) anyerror!void {}
++        fn draft(_: *anyopaque, _: []const lanes.backend.DraftRequest) anyerror!void {}
++        fn release(_: *anyopaque, _: *lanes.Stream) void {}
++        fn firstRow(_: *anyopaque, _: *lanes.Stream) anyerror!lanes.logprob.Row {
++            return .{ .token = 7, .logprob = -0.25, .count = 0 };
++        }
++        fn dTaps(_: *anyopaque) []const u32 {
++            return &.{};
++        }
++        fn dFacts(_: *anyopaque) lanes.drafter.Facts {
++            return .{ .depth = 4, .step_ms = 1.0 };
++        }
++        fn dOpen(_: *anyopaque, _: *lanes.Stream) anyerror!void {}
++        fn dAbsorb(_: *anyopaque, _: []const lanes.drafter.Absorb) anyerror!void {}
++        fn dHold(_: *anyopaque, _: []const lanes.drafter.Hold) anyerror!void {}
++        fn dHeld(_: *anyopaque, _: []const *lanes.Stream, _: []const []u32) anyerror!void {}
++        fn dRelease(_: *anyopaque, _: *lanes.Stream) void {}
++        fn close(_: *anyopaque) void {}
++        fn reserve(_: *anyopaque, _: u32) anyerror!void {}
++    };
++    const d_vt: lanes.drafter.Drafter.VTable = .{
++        .taps = Dummy.dTaps,
++        .facts = Dummy.dFacts,
++        .open = Dummy.dOpen,
++        .absorb = Dummy.dAbsorb,
++        .hold = Dummy.dHold,
++        .held = Dummy.dHeld,
++        .release = Dummy.dRelease,
++    };
++    const Opened = struct {
++        drafter: lanes.drafter.Drafter,
++        ctx: *anyopaque,
++        close: *const fn (*anyopaque) void,
++        reserve: *const fn (*anyopaque, u32) anyerror!void,
++    };
++    var tag: u8 = 0;
++    const F = struct {
++        pub const model_type = "test_lp";
++        var vt_ref: *const lanes.drafter.Drafter.VTable = undefined;
++        pub fn openDrafter(_: Allocator, _: std.Io, p: *anyopaque, _: []const u8, _: u8) !Opened {
++            return .{ .drafter = .{ .kind = "DFlash2", .ptr = p, .vtable = vt_ref }, .ctx = p, .close = Dummy.close, .reserve = Dummy.reserve };
++        }
++    };
++    F.vt_ref = &d_vt;
++    const base_vt: lanes.backend.Backend.VTable = .{
++        .prefill = Dummy.prefill,
++        .first = Dummy.first,
++        .queue = Dummy.queue,
++        .read = Dummy.read,
++        .verify = Dummy.verify,
++        .keep = Dummy.keep,
++        .draft = Dummy.draft,
++        .release = Dummy.release,
++    };
++    var with_lp_vt = base_vt;
++    with_lp_vt.first_row = Dummy.firstRow;
++    const Loaded = struct { backend: lanes.backend.Backend, facts: lanes.Model, stream_bytes: usize, ctx: *anyopaque };
++    const o: api.Open = .{ .dir = "target", .model_type = F.model_type, .drafter = "dflash" };
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var problem: []const u8 = "";
++
++    var s_no = (try wrap(F, arena.allocator(), std.testing.allocator, std.testing.io, Loaded{ .backend = .{ .ptr = &tag, .vtable = &base_vt }, .facts = .{}, .stream_bytes = 0, .ctx = &tag }, o, &problem)) orelse return error.TestUnexpectedResult;
++    defer s_no.close(std.testing.allocator);
++    try std.testing.expect(s_no.backend.vtable.first_row == null);
++
++    var s_yes = (try wrap(F, arena.allocator(), std.testing.allocator, std.testing.io, Loaded{ .backend = .{ .ptr = &tag, .vtable = &with_lp_vt }, .facts = .{}, .stream_bytes = 0, .ctx = &tag }, o, &problem)) orelse return error.TestUnexpectedResult;
++    defer s_yes.close(std.testing.allocator);
++    try std.testing.expect(s_yes.backend.vtable.first_row != null);
++    var st: lanes.Stream = undefined;
++    const row = try s_yes.backend.firstRow(&st);
++    try std.testing.expectEqual(@as(u32, 7), row.token);
++}
+-- 
+2.43.0
+

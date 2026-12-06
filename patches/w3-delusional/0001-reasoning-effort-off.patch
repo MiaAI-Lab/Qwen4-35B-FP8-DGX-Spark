@@ -1,0 +1,170 @@
+From 97ebb6f38c0392a212ac178d887ec8befe3d283b Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Sun, 6 Dec 2026 23:57:21 +0500
+Subject: [PATCH] fix(server): accept reasoning_effort "off" and coerce "none"
+ to "off"
+
+---
+ TensorFold/zig/src/server/fields.zig | 92 +++++++++++++++++++++-------
+ 1 file changed, 71 insertions(+), 21 deletions(-)
+
+diff --git a/TensorFold/zig/src/server/fields.zig b/TensorFold/zig/src/server/fields.zig
+index b63c5f9..06b6b22 100644
+--- a/TensorFold/zig/src/server/fields.zig
++++ b/TensorFold/zig/src/server/fields.zig
+@@ -6,7 +6,7 @@ const Value = json.Value;
+ const Cx = errors.Cx;
+ const Allocator = std.mem.Allocator;
+ 
+-pub const efforts = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
++pub const efforts = [_][]const u8{ "none", "off", "minimal", "low", "medium", "high", "xhigh", "max" };
+ const effort_order = [_][]const u8{ "max", "xhigh", "high", "medium", "low", "minimal" }; // highest first
+ 
+ /// Python's type name for ``'<type>' object has no attribute 'get'``.
+@@ -221,17 +221,17 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+         effort = k.field("reasoning_effort");
+     };
+     if (effort) |e| {
+-        if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
++        if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, off, minimal, low, medium, high, xhigh or max");
+         out.effort = coerceEffort(e.string, levels);
+-        out.enable = !std.mem.eql(u8, e.string, "none");
++        out.enable = !isOffEffort(e.string);
+     }
+     if (kw_object) if (enable) |on| {
+         out.enable = on.truthy();
+-        if (out.enable.? and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
++        if (out.enable.? and out.effort != null and isOffEffort(out.effort.?)) out.effort = null;
+     };
+     if (top) |on| {
+         out.enable = on;
+-        if (on and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
++        if (on and out.effort != null and isOffEffort(out.effort.?)) out.effort = null;
+     }
+     if (kw_object) if (kwargs) |k| if (k.get("clear_thinking")) |c| if (c != .null) {
+         if (c != .bool) return cx.refuse("chat_template_kwargs.clear_thinking must be true or false");
+@@ -245,26 +245,49 @@ fn isEffort(s: []const u8) bool {
+     return false;
+ }
+ 
++fn isOffEffort(s: []const u8) bool {
++    return std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "off");
++}
++
++fn hasLevel(levels: []const []const u8, name: []const u8) bool {
++    for (levels) |l| if (std.mem.eql(u8, l, name)) return true;
++    return false;
++}
++
++fn hasQuoted(template: []const u8, name: []const u8) bool {
++    var at: usize = 0;
++    while (std.mem.indexOfPos(u8, template, at, name)) |i| : (at = i + 1) {
++        if (i == 0 or i + name.len >= template.len) continue;
++        const open = template[i - 1];
++        const close = template[i + name.len];
++        if ((open == '\'' or open == '"') and (close == '\'' or close == '"')) return true;
++    }
++    return false;
++}
++
+ fn order(name: []const u8) ?usize {
+     for (effort_order, 0..) |e, i| if (std.mem.eql(u8, e, name)) return i;
+     return null;
+ }
+ 
+ /// The effort a request itself names, on the template's levels; null for none or `none` (never --reasoning-effort).
++/// When the template itself names `off` (e.g. Qwen4's ('xhigh', 'high', 'low', 'off')), `none` and `off` resolve to `"off"`.
+ pub fn namedEffort(request: ?[]const u8, levels: []const []const u8) ?[]const u8 {
+     const e = request orelse return null;
+-    return if (std.mem.eql(u8, e, "none")) null else coerceEffort(e, levels);
++    if (isOffEffort(e)) return if (hasLevel(levels, "off")) "off" else null;
++    return coerceEffort(e, levels);
+ }
+ 
+-/// The nearest level the template names, ties going higher; xhigh and none stay.
++/// The nearest level the template names, ties going higher; xhigh stays, and none/off coerce to `"off"` when the template expects `"off"`.
+ pub fn coerceEffort(effort: []const u8, levels: []const []const u8) []const u8 {
+     if (levels.len == 0) {
+         if (std.mem.eql(u8, effort, "high") or std.mem.eql(u8, effort, "max")) return "xhigh";
+         if (std.mem.eql(u8, effort, "minimal")) return "low";
+         return effort;
+     }
+-    for (levels) |l| if (std.mem.eql(u8, l, effort)) return effort;
+-    if (std.mem.eql(u8, effort, "xhigh") or std.mem.eql(u8, effort, "none")) return effort;
++    if (hasLevel(levels, effort)) return effort;
++    if (isOffEffort(effort)) return if (hasLevel(levels, "off")) "off" else "none";
++    if (std.mem.eql(u8, effort, "xhigh")) return effort;
+     const want = order(effort) orelse return effort;
+     var best: []const u8 = effort;
+     var best_key: [2]usize = .{ std.math.maxInt(usize), std.math.maxInt(usize) };
+@@ -283,16 +306,10 @@ pub fn coerceEffort(effort: []const u8, levels: []const []const u8) []const u8 {
+ pub fn effortLevels(a: Allocator, template: []const u8) Allocator.Error![]const []const u8 {
+     var found: std.ArrayList([]const u8) = .empty;
+     for (effort_order) |name| {
+-        var at: usize = 0;
+-        while (std.mem.indexOfPos(u8, template, at, name)) |i| : (at = i + 1) {
+-            if (i == 0 or i + name.len >= template.len) continue;
+-            const open = template[i - 1];
+-            const close = template[i + name.len];
+-            if ((open == '\'' or open == '"') and (close == '\'' or close == '"')) {
+-                try found.append(a, name);
+-                break;
+-            }
+-        }
++        if (hasQuoted(template, name)) try found.append(a, name);
++    }
++    if ((found.items.len > 0 or std.mem.indexOf(u8, template, "reasoning_effort") != null) and hasQuoted(template, "off")) {
++        try found.append(a, "off");
+     }
+     return found.items;
+ }
+@@ -367,11 +384,44 @@ test "efforts and numbers" {
+     const levels = [_][]const u8{ "low", "medium", "xhigh" };
+     try std.testing.expectEqualStrings("xhigh", coerceEffort("high", &levels));
+     try std.testing.expectEqualStrings("low", coerceEffort("minimal", &levels));
++    try std.testing.expectEqualStrings("none", coerceEffort("none", &levels));
++    try std.testing.expectEqualStrings("none", coerceEffort("off", &levels));
++    try std.testing.expect(namedEffort("none", &levels) == null);
++    try std.testing.expect(namedEffort("off", &levels) == null);
+     try std.testing.expectEqualStrings("xhigh", coerceEffort("max", &.{}));
+     try std.testing.expectEqual(@as(?f64, 1000.5), pyFloat(" 1_000.5 "));
+     try std.testing.expect(pyFloat("1__0") == null and pyFloat(".") == null);
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+-    try std.testing.expectEqualStrings("-12", (try pyIntText(arena.allocator(), " -0_12 ")).?);
+-    try std.testing.expect(try pyIntText(arena.allocator(), "8.0") == null);
++    const a = arena.allocator();
++    try std.testing.expectEqualStrings("-12", (try pyIntText(a, " -0_12 ")).?);
++    try std.testing.expect(try pyIntText(a, "8.0") == null);
++
++    // Qwen4-style template naming ('xhigh', 'high', 'low', 'off'): accept "off" and coerce "none" -> "off".
++    const qwen4_tpl = "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}";
++    const q4 = try effortLevels(a, qwen4_tpl);
++    try std.testing.expectEqual(@as(usize, 4), q4.len);
++    try std.testing.expectEqualStrings("off", q4[3]);
++    try std.testing.expectEqualStrings("off", coerceEffort("off", q4));
++    try std.testing.expectEqualStrings("off", coerceEffort("none", q4));
++    try std.testing.expectEqualStrings("high", coerceEffort("medium", q4));
++    try std.testing.expectEqualStrings("low", coerceEffort("minimal", q4));
++    try std.testing.expectEqualStrings("off", namedEffort("off", q4).?);
++    try std.testing.expectEqualStrings("off", namedEffort("none", q4).?);
++
++    // Unrelated template mentioning 'off' without reasoning_effort stays empty.
++    const plain_tpl = "{%- if mode == 'off' -%}x{%- endif -%}";
++    try std.testing.expectEqual(@as(usize, 0), (try effortLevels(a, plain_tpl)).len);
++
++    // thinkingFields accepts "off" and coerces "none" -> "off" on Qwen4 levels, disabling thinking.
++    var cx: Cx = .{ .a = a };
++    const off_res = try thinkingFields(&cx, (try json.parse(a, "{\"reasoning_effort\":\"off\"}")).ok, q4);
++    try std.testing.expectEqualStrings("off", off_res.effort.?);
++    try std.testing.expectEqual(@as(?bool, false), off_res.enable);
++    const none_res = try thinkingFields(&cx, (try json.parse(a, "{\"reasoning_effort\":\"none\"}")).ok, q4);
++    try std.testing.expectEqualStrings("off", none_res.effort.?);
++    try std.testing.expectEqual(@as(?bool, false), none_res.enable);
++    const override_res = try thinkingFields(&cx, (try json.parse(a, "{\"reasoning_effort\":\"off\",\"thinking\":true}")).ok, q4);
++    try std.testing.expect(override_res.effort == null);
++    try std.testing.expectEqual(@as(?bool, true), override_res.enable);
+ }
+-- 
+2.43.0
+
