@@ -404,6 +404,8 @@ test "shared window keys: canonical device_lanes ignores per-lane row permutatio
     var s: parts.Scratch = undefined;
     s.h = 0x3000;
     s.cap = 64;
+    s.lanes_tab = 0x7000;
+    s.gdn_lanes_tab = 0x8000;
     var l0 = laneOf(&d, &q0, &b0);
     var l1 = laneOf(&d, &q1, &b1);
     l0.pos = 100;
@@ -417,4 +419,24 @@ test "shared window keys: canonical device_lanes ignores per-lane row permutatio
     b0[0].ptr += 0x1000;
     const k_b = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
     try t.expectEqual(k_a, k_b);
+    // Toggling any_streams must separate shape slots so fn_scatter_lane_streams is never skipped on replay.
+    l0.streams = 0x9000;
+    const k_streams = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expect(!std.meta.eql(wg.slotOf(k_a), wg.slotOf(k_streams)));
+    l0.streams = 0;
+    // With external drafter taps active (G1), device_lanes stays enabled and hashes tap plan + ring_rows.
+    const taps = @import("cuda_batch_taps.zig");
+    const saved_plan = taps.plan;
+    defer taps.plan = saved_plan;
+    taps.plan = .{ .layers = .{ 4, 12, 20, 28, 36, 0, 0, 0 }, .n = 5, .ring_rows = 4480, .mode = .mixed };
+    const k_tap_a = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expect(!std.meta.eql(wg.slotOf(k_a), wg.slotOf(k_tap_a)));
+    l0.rows = 2;
+    l1.rows = 4;
+    const k_tap_b = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expectEqual(k_tap_a, k_tap_b);
+    s.lanes_tab = 0x7100;
+    const k_tap_moved = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expect(!std.meta.eql(k_tap_b, k_tap_moved));
+    try t.expectEqual(wg.slotOf(k_tap_b), wg.slotOf(k_tap_moved));
 }

@@ -99,6 +99,9 @@ const Held = struct {
     host: *Host,
     draft: *Draft,
     stats: Stats = .{},
+    shared_costs: [128]lanes.config.Cost = undefined,
+    n_shared_costs: usize = 0,
+    snap_shared_rows: bool = false,
     table: lanes.drafter.Drafter.VTable = undefined,
     inner: lanes.drafter.Drafter = undefined,
 
@@ -109,7 +112,14 @@ const Held = struct {
         return of(p).inner.taps();
     }
     fn facts(p: *anyopaque) lanes.drafter.Facts {
-        return of(p).inner.facts();
+        const h = of(p);
+        var f = h.inner.facts();
+        if (h.n_shared_costs > 0) {
+            f.shared_costs = h.shared_costs[0..h.n_shared_costs];
+            f.window_costs_lone = true;
+        }
+        if (h.snap_shared_rows) f.snap_shared_rows = true;
+        return f;
     }
     fn openStream(p: *anyopaque, s: *lanes.Stream) anyerror!void {
         return of(p).inner.open(s);
@@ -208,10 +218,116 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, engine: *prompt.Engine, stream: 
 }
 
 /// The target's window ms for the depth rule: `one` for a row and `row` for each more, up to two blocks of rows.
+/// Lone-lane curve (1..16) is preserved untouched so 1x grants remain identical.
 pub fn setCosts(p: *anyopaque, one: f64, row: f64) void {
     const h: *Held = @ptrCast(@alignCast(p));
     for (1..2 * h.draft.c.block + 1) |rows| h.draft.setCost(@intCast(rows), one + row * @as(f64, @floatFromInt(rows - 1)));
     std.log.info("flashnext: a window of one row takes {d:.1} ms, {d:.2} ms a row more", .{ one, row });
+}
+
+/// Builds a finite, monotone non-decreasing 1..max_width shared cost table from measured points using
+/// linear interpolation between probes and affine marginal-slope continuation past the widest probe (never through-origin).
+pub fn buildSharedCosts(measured_in: []const lanes.config.Cost, max_width: usize, out: *[128]lanes.config.Cost) usize {
+    const limit = @min(max_width, out.len);
+    if (limit == 0) return 0;
+    var pts: [32]lanes.config.Cost = undefined;
+    var n_pts: usize = 0;
+    for (measured_in) |c| {
+        if (c.width < 1 or c.width > limit) continue;
+        if (!std.math.isFinite(c.ms) or c.ms <= 0) continue;
+        var updated = false;
+        for (pts[0..n_pts]) |*p| {
+            if (p.width == c.width) {
+                p.ms = c.ms;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated and n_pts < pts.len) {
+            pts[n_pts] = c;
+            n_pts += 1;
+        }
+    }
+    if (n_pts == 0) return 0;
+    std.mem.sort(lanes.config.Cost, pts[0..n_pts], {}, struct {
+        fn less(_: void, a: lanes.config.Cost, b: lanes.config.Cost) bool {
+            return a.width < b.width;
+        }
+    }.less);
+    // Enforce monotone non-decreasing measured anchors so slopes and interpolated values are non-decreasing.
+    for (1..n_pts) |i| {
+        if (pts[i].ms < pts[i - 1].ms) pts[i].ms = pts[i - 1].ms;
+    }
+    const widest = pts[n_pts - 1];
+    const tail_slope: f64 = if (n_pts >= 2) blk: {
+        const prev = pts[n_pts - 2];
+        const span: f64 = @floatFromInt(widest.width - prev.width);
+        break :blk if (span > 0) @max(0.0, (widest.ms - prev.ms) / span) else 0.0;
+    } else 0.0;
+    var prev_val: f64 = 0.0;
+    for (0..limit) |i| {
+        const w: u32 = @intCast(i + 1);
+        var val: f64 = undefined;
+        if (w <= pts[0].width) {
+            val = pts[0].ms;
+        } else if (w >= widest.width) {
+            val = widest.ms + tail_slope * @as(f64, @floatFromInt(w - widest.width));
+        } else {
+            var hi_idx: usize = 1;
+            while (hi_idx < n_pts and pts[hi_idx].width < w) : (hi_idx += 1) {}
+            const hi = pts[hi_idx];
+            if (hi.width == w) {
+                val = hi.ms;
+            } else {
+                const lo = pts[hi_idx - 1];
+                const span: f64 = @floatFromInt(hi.width - lo.width);
+                val = lo.ms + (hi.ms - lo.ms) * @as(f64, @floatFromInt(w - lo.width)) / span;
+            }
+        }
+        if (i > 0 and val < prev_val) val = prev_val;
+        prev_val = val;
+        out[i] = .{ .width = w, .ms = val };
+    }
+    return limit;
+}
+
+/// Publishes multi-lane shared verify costs (1..128) with owned storage on Held and enables window_costs_lone + row snapping.
+pub fn setSharedCosts(p: *anyopaque, measured: []const lanes.config.Cost, max_width: usize, snap_rows: bool) void {
+    const h: *Held = @ptrCast(@alignCast(p));
+    h.n_shared_costs = buildSharedCosts(measured, max_width, &h.shared_costs);
+    h.snap_shared_rows = snap_rows and h.n_shared_costs > 0;
+    if (h.n_shared_costs > 0) {
+        const w16 = if (h.n_shared_costs >= 16) h.shared_costs[15].ms else h.shared_costs[h.n_shared_costs - 1].ms;
+        const w32 = if (h.n_shared_costs >= 32) h.shared_costs[31].ms else h.shared_costs[h.n_shared_costs - 1].ms;
+        const w64 = if (h.n_shared_costs >= 64) h.shared_costs[63].ms else h.shared_costs[h.n_shared_costs - 1].ms;
+        const wmax = h.shared_costs[h.n_shared_costs - 1].ms;
+        std.log.info("flashnext: DFlash2 shared costs 1..{d} (lone untouched, snap={}): 16={d:.1}ms 32={d:.1}ms 64={d:.1}ms {d}={d:.1}ms", .{ h.n_shared_costs, h.snap_shared_rows, w16, w32, w64, h.n_shared_costs, wmax });
+    }
+}
+
+test "buildSharedCosts: monotone affine continuation 1..128 straddling 33 and 64 without through-origin cliff" {
+    const t = std.testing;
+    var out: [128]lanes.config.Cost = undefined;
+    const pts = [_]lanes.config.Cost{
+        .{ .width = 1, .ms = 16.7 },
+        .{ .width = 8, .ms = 22.2 },
+        .{ .width = 16, .ms = 28.5 },
+        .{ .width = 32, .ms = 40.0 },
+        .{ .width = 36, .ms = 44.0 },
+        .{ .width = 64, .ms = 60.0 },
+        // duplicate overrides, non-finite ignored
+        .{ .width = 64, .ms = 58.0 },
+        .{ .width = 96, .ms = std.math.nan(f64) },
+    };
+    const n = buildSharedCosts(&pts, 128, &out);
+    try t.expectEqual(@as(usize, 128), n);
+    try t.expectApproxEqAbs(@as(f64, 16.7), out[0].ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 40.0), out[31].ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 44.0), out[35].ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 58.0), out[63].ms, 1e-9);
+    // Tail slope = (58 - 44) / (64 - 36) = 0.5 ms/row -> 128 = 58 + 0.5 * 64 = 90.0 (NOT 58*2 = 116 through origin).
+    try t.expectApproxEqAbs(@as(f64, 90.0), out[127].ms, 1e-9);
+    for (1..n) |i| try t.expect(out[i].ms >= out[i - 1].ms and std.math.isFinite(out[i].ms));
 }
 
 fn reserve(p: *anyopaque, streams: u32) anyerror!void {

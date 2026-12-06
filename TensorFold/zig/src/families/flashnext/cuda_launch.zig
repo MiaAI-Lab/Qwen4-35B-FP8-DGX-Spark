@@ -167,6 +167,12 @@ pub const Tri = struct {
         try g.tapRows(t.s, h, pos, ring, ring_rows, width, at, rows, d, ss, mode);
     }
 
+    /// glue.tapRowsLanes: single-launch device-table multi-lane drafter tap (our glue only).
+    pub fn tapRowsLanes(t: Tri, h: u64, extra: u64, li: u64, ring_rows: usize, width: usize, at: usize, rows: usize, d: usize, ss: usize, mode: usize) !void {
+        const g = t.own orelse return error.NativeGlueRequired;
+        try g.tapRowsLanes(t.s, h, extra, li, ring_rows, width, at, rows, d, ss, mode);
+    }
+
     /// glue.rmsnorm per row and `group` features: bf16 out [rows, dims] and 32-group sums; x rows `x_stride` apart.
     pub fn rmsnorm(t: Tri, x: u64, w: u64, out: u64, xs: u64, eps: f32, x_stride: usize, rows: usize, dims: usize, group: usize) !void {
         if (t.glue("_rmsnorm")) |g| return g.rmsnorm(t.s, x, w, out, xs, eps, x_stride, rows, dims, group);

@@ -228,6 +228,7 @@ pub const SharedKey = struct {
         var h: Hash = .{};
         var rows: usize = 0;
         var all_no_logits = true;
+        var any_streams = false;
         var max_rows: usize = 0;
         var max_blocks: usize = 0;
         var max_cap: usize = 0;
@@ -235,6 +236,7 @@ pub const SharedKey = struct {
         for (lanes) |l| {
             rows += l.rows;
             if (l.logits != 0) all_no_logits = false;
+            if (l.streams != 0) any_streams = true;
             max_rows = @max(max_rows, l.rows);
             max_cap = @max(max_cap, l.seq.cap);
             if (l.keep) |kp| {
@@ -255,7 +257,9 @@ pub const SharedKey = struct {
             if (ends / wt.index_ratio > wt.index_top) max_blocks = @max(max_blocks, @min(parts.scoreStride(l.seq.cap), cdiv(ends, wt.index_ratio)));
         }
         const gdn_lanes = @import("cuda_batch_gdn_lanes.zig");
-        const device_lanes = attn and lanes.len >= 2 and lanes.len <= gdn_lanes.gdn_lanes_max and all_no_logits and max_rows < 64 and gdn_lanes.on() and !@import("cuda_batch_taps.zig").on();
+        const taps = @import("cuda_batch_taps.zig");
+        const taps_on = taps.on();
+        const device_lanes = attn and lanes.len >= 2 and lanes.len <= gdn_lanes.gdn_lanes_max and all_no_logits and max_rows < 64 and gdn_lanes.on() and (!taps_on or taps.w2G1On());
         if (device_lanes) {
             const batch_lanes = @import("cuda_batch_lanes.zig");
             const widest_b = batch_lanes.widestBucket(max_rows);
@@ -298,7 +302,16 @@ pub const SharedKey = struct {
             h.fixed(@intFromBool(score_d16));
             const sel_tiles: usize = if (long_sel) selectLongTiles(rows, max_blocks) else 0;
             h.fixed(@intFromBool(long_sel));
-            h.values(&[_]u64{ score_tiles, sel_tiles, nb, b_fine, b_128, b_512, s.h, s.cap, scores, model, out });
+            h.fixed(@intFromBool(any_streams));
+            h.fixed(@intFromBool(qh > 8 and has_sparse and rows < 10));
+            h.fixed(@intFromBool(taps_on));
+            if (taps_on) {
+                h.fixed(taps.plan.n);
+                h.fixed(@intFromEnum(taps.plan.mode));
+                for (taps.plan.layers[0..taps.plan.n]) |tl| h.fixed(tl);
+                h.values(&[_]u64{taps.plan.ring_rows});
+            }
+            h.values(&[_]u64{ score_tiles, sel_tiles, nb, b_fine, b_128, b_512, s.h, s.cap, s.lanes_tab, s.gdn_lanes_tab, scores, model, out });
             return .{ .lanes = @intCast(lanes.len), .rows = @intCast(rows), .attn = attn, .head_reduce = head_reduce, .shape = h.shape.final(), .moving = h.moving.final() };
         }
         rows = 0;

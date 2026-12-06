@@ -90,6 +90,12 @@ pub fn putExtra(tab: []u8, i: usize, tail_ptr: u64, streams_ptr: u64) void {
     extra[lanes_n + i] = streams_ptr;
 }
 
+/// Lane `i`'s drafter tap ring device pointer (0 = unbound / no ring, skipped in fn_tap_rows_lanes).
+pub fn putTapRing(tab: []u8, i: usize, tap_ring_ptr: u64) void {
+    const extra: []u64 = @alignCast(std.mem.bytesAsSlice(u64, tab[state.lanes_extra_off..state.lanes_ptrs_off]));
+    extra[2 * lanes_n + i] = tap_ring_ptr;
+}
+
 /// Canonical max-rows bucket so variable per-lane `l.rows` tuples reuse the exact same CUDA graph grids!
 pub fn widestBucket(max_rows: usize) usize {
     if (max_rows <= 1) return 1;
@@ -120,12 +126,15 @@ pub fn stageAttn(pass: anytype) !void {
     const used_bytes = state.lanes_ptrs_off + max_slots * state.lanes_slot_bytes;
     const tab = pass.s.hostLanes()[0..used_bytes];
     @memset(tab, 0);
+    const taps = @import("cuda_batch_taps.zig");
+    const taps_on = taps.on();
     var row0: usize = 0;
     for (pass.lanes, 0..) |l, i| {
         for (0..l.seq.kc.len) |ai| putCaches(tab, ai, i, l.seq.kc[ai].ptr, l.seq.vc[ai].ptr, l.seq.ikc[ai].ptr, l.seq.pooled[ai].ptr);
         putLane(tab, i, row0, l.pos, l.rows);
         putPg(tab, i, l.seq.pg);
         putExtra(tab, i, l.seq.tail.ptr, l.streams);
+        putTapRing(tab, i, if (taps_on) (taps.ringOf(l.seq.gen) orelse 0) else 0);
         row0 += l.rows;
     }
     try pass.upload(pass.s.lanes_tab, tab);

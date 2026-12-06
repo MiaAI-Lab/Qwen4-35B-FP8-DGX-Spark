@@ -2,7 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const most_rows = 64;
+const most_rows = 128;
 const rate = 0.1; // weight of the newest round at a width
 const enough = 4; // rounds at a width before it counts
 const heaviest = 16; // a width's rounds past this weigh no more in the fit
@@ -91,16 +91,28 @@ const Fit = struct {
         w.ms[at] += weight * (ms - w.ms[at]);
     }
 
-    /// While a stream count has no fit and has not measured every width of `spread`: the rows this round may take.
-    fn cap(f: *const Fit, streams: usize) ?u64 {
+    /// While a stream count has no fit and has not measured every reachable width of `spread`: the rows this round may take.
+    fn cap(f: *const Fit, streams: usize, max_width: u64, fixed_block: bool) ?u64 {
+        const limit = @min(@as(u64, most_rows), max_width);
+        const deltas: [3]u64 = if (fixed_block and @import("allocate.zig").w2G1On()) .{ 0, streams, 2 * streams } else spread;
+        var opts: [3]u64 = undefined;
+        var n_opts: usize = 0;
+        for (deltas) |past| {
+            const candidate = @as(u64, streams) + past;
+            if (candidate <= limit) {
+                opts[n_opts] = candidate;
+                n_opts += 1;
+            }
+        }
+        if (n_opts < 2) return null; // fewer than 2 reachable probe widths: finish learning instead of stalling
         const w = for (f.widths.items) |*x| {
             if (x.streams == streams) break x;
-        } else return streams; // nothing measured here yet: start from the plain width
+        } else return opts[0]; // nothing measured here yet: start from the plain width
         if (w.slope(f.clock) != null) return null;
         var measured = true;
-        for (spread) |past| measured = measured and streams + past <= most_rows and w.counted(streams + past, f.clock);
-        if (measured) return null; // every width counted and still no fit: the table fits
-        return streams + spread[@intCast((f.clock / enough) % spread.len)];
+        for (opts[0..n_opts]) |cand| measured = measured and w.counted(@intCast(cand), f.clock);
+        if (measured) return null; // every reachable width counted and still no fit: the table fits
+        return opts[@intCast((f.clock / enough) % n_opts)];
     }
 
     /// The fit at the nearest stream count that has one.
@@ -122,6 +134,7 @@ const Fit = struct {
 pub const RowCost = struct {
     all: Fit = .{},
     greedy: Fit = .{}, // rounds without a sampled stream: a sampled row costs more, as the overhead keeps apart
+    fixed_block: bool = false, // fixed-block drafters probe wider spreads {0, streams, 2*streams}
 
     pub fn deinit(c: *RowCost, gpa: Allocator) void {
         c.all.widths.deinit(gpa);
@@ -138,14 +151,19 @@ pub const RowCost = struct {
     /// The most rows a shared round may take: `most`, or a width to measure while learning (no fit forms at one width).
     pub fn capRows(c: *const RowCost, streams: usize, sampled: bool, most: u64) u64 {
         if (streams < 2 or c.all.clock == 0) return most;
-        const width = (if (sampled) c.all else c.greedy).cap(streams) orelse return most;
+        const width = (if (sampled) c.all else c.greedy).cap(streams, most, c.fixed_block) orelse return most;
         return @min(width, most);
     }
 
     /// While learning, the width capRows measures, reached whatever it costs (0 once a fit or the table holds).
     pub fn leastRows(c: *const RowCost, streams: usize, sampled: bool) u64 {
+        return c.leastRowsBounded(streams, sampled, most_rows);
+    }
+
+    /// Bounded variant skipping unreachable probe widths above `most`.
+    pub fn leastRowsBounded(c: *const RowCost, streams: usize, sampled: bool, most: u64) u64 {
         if (streams < 2 or c.all.clock == 0) return 0;
-        return (if (sampled) c.all else c.greedy).cap(streams) orelse 0;
+        return (if (sampled) c.all else c.greedy).cap(streams, most, c.fixed_block) orelse 0;
     }
 
     /// The ms each row costs past the table (below it when rows cost less); nothing while no fit clears its noise.
@@ -447,4 +465,37 @@ test "row cost: while learning, a round reaches the width it measures; nothing i
     try t.expect(seen[0] and seen[1] and seen[2]);
     try t.expectApproxEqAbs(@as(f64, -1.5), c.extraMs(4, false), 1e-9);
     try t.expectEqual(@as(u64, 0), c.leastRows(4, false));
+}
+
+test "row cost: fixed_block probes {0, streams, 2*streams} up to 128 and skips unreachable widths" {
+    var c: RowCost = .{ .fixed_block = true };
+    defer c.deinit(t.allocator);
+    try c.observe(t.allocator, 16, 16, 10, false);
+    var seen_16 = false;
+    var seen_32 = false;
+    var seen_48 = false;
+    for (0..32) |_| {
+        const w = c.capRows(16, false, 128);
+        if (w == 16) seen_16 = true;
+        if (w == 32) seen_32 = true;
+        if (w == 48) seen_48 = true;
+        try c.observe(t.allocator, 16, w, 10, false);
+    }
+    try t.expect(seen_16 and seen_32 and seen_48);
+    try t.expectEqual(@as(u64, 128), c.capRows(16, false, 128));
+    // Observe wide rows > 64 up to 128 cleanly (separate fit so collinear slope is not diluted by flat 16..48 probes).
+    var wide: RowCost = .{ .fixed_block = true };
+    defer wide.deinit(t.allocator);
+    for ([_]u64{ 64, 96, 128 }) |r| try feed(&wide, 16, r, 2.0 * @as(f64, @floatFromInt(r)), 8);
+    try t.expectApproxEqAbs(@as(f64, 2.0), wide.extraMs(16, false), 1e-9);
+    // Unreachable 2*streams = 192 skipped when streams = 64, max = 128; completes without stalling.
+    var narrow: RowCost = .{ .fixed_block = true };
+    defer narrow.deinit(t.allocator);
+    try narrow.observe(t.allocator, 64, 64, 5, false);
+    for (0..24) |_| {
+        const w = narrow.capRows(64, false, 128);
+        try t.expect(w == 64 or w == 128);
+        try narrow.observe(t.allocator, 64, w, 5, false);
+    }
+    try t.expectEqual(@as(u64, 0), narrow.leastRowsBounded(64, false, 128));
 }

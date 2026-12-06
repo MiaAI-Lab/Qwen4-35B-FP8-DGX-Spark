@@ -89,8 +89,21 @@ pub fn headSupportsPruning(h: layers.Proj) bool {
     return h != .tfq5;
 }
 
-/// An N-node tree cannot reach past draft row N; explicit lanes retain their full candidate rows.
+/// TF_FLASHNEXT_W2_G1=0 disables Wave 2 G1 block=8 scored-head prefix pruning.
+fn w2G1On() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_W2_G1") orelse return true;
+    return v[0] != '0';
+}
+
+/// An N-node tree (block=16) cannot reach past draft row N; a plain chain (block=8, G1) only needs max(depth) rows
+/// clamped to 1..block-1 (retaining all 8 attention rows); explicit lanes always retain their full candidate rows.
 pub fn selectionRows(block: usize, nodes: usize, items: []const dr.Hold) usize {
+    if (block == 8 and w2G1On()) {
+        for (items) |it| if (it.lanes != null) return block - 1;
+        var max_depth: usize = 0;
+        for (items) |it| max_depth = @max(max_depth, it.depth);
+        return @max(@as(usize, 1), @min(block - 1, max_depth));
+    }
     if (block != 16 or nodes == 0) return block - 1;
     for (items) |it| if (it.lanes != null) return block - 1;
     return @min(block - 1, nodes);
@@ -160,9 +173,9 @@ pub fn forward(d: anytype, items: []const dr.Hold, contexts: []const *draft.Ctx)
     errdefer cuda.completion.drain(e.d, e.stream, "a failed DFlash frame did not drain before its pinned staging was reused");
     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(d.ids, st.ptr, B * 4, e.stream.handle), "cuMemcpyHtoDAsync");
     try e.d.check(e.d.api.cuMemcpyHtoDAsync_v2(d.segments, st.ptr + segments_at, items.len * @sizeOf(Segment), e.stream.handle), "cuMemcpyHtoDAsync");
-    const per_stream = selectionRowsFor(d, items);
-    const rows = items.len * per_stream;
     const mixed = mixedHeadPath(d, contexts);
+    const per_stream = if (c.block == 8 and mixed) c.block - 1 else selectionRowsFor(d, items);
+    const rows = items.len * per_stream;
     const spanned = try draft.graphs.holdRows(d, items.len, contexts, narrow(contexts), per_stream, kernels);
     if (!mixed) try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + words_at, d.words, rows * lp_words * 4, e.stream.handle), "cuMemcpyDtoHAsync");
     try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(st.ptr + hp_at, d.hp, rows * c.rank * 2, e.stream.handle), "cuMemcpyDtoHAsync");

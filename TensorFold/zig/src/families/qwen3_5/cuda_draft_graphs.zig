@@ -212,7 +212,7 @@ fn holdKey(streams: usize, per_stream: usize, contexts: anytype, narrow: bool, p
     return .{ .streams = @intCast(streams), .per_stream = @intCast(per_stream), .narrow = narrow, .projection_role = projection_role, .width_mask = width_mask };
 }
 
-/// Eight resident variants per stream count bound graph memory; a ninth evicts one.
+/// Sixteen resident variants per stream count bound graph memory (covers per_stream 1..7 x width_mask without thrashing).
 fn boundHolds(g: *Graphs, streams: u8) ?HoldKey {
     var count: usize = 0;
     var evict: ?HoldKey = null;
@@ -221,7 +221,7 @@ fn boundHolds(g: *Graphs, streams: u8) ?HoldKey {
         count += 1;
         if (evict == null) evict = entry.key_ptr.*;
     };
-    if (count < 8) return null;
+    if (count < 16) return null;
     const key = evict.?;
     g.holds.getPtr(key).?.exec.deinit();
     _ = g.holds.remove(key);

@@ -58,9 +58,9 @@ pub fn qidsRows(cap: usize) usize {
 pub const attn_lanes: usize = 32;
 pub const lanes_pg: usize = attn_lanes * 2 * 8;
 pub const lanes_ints_off: usize = lanes_pg;
-/// Extra per-lane pointers after ints: [attn_lanes]tail_ptr, [attn_lanes]streams_ptr (for device-table PLE & stream scatter).
+/// Extra per-lane pointers after ints: [attn_lanes]tail_ptr, [attn_lanes]streams_ptr, [attn_lanes]tap_ring_ptr.
 pub const lanes_extra_off: usize = std.mem.alignForward(usize, lanes_ints_off + (4 * attn_lanes + att_rows + attn_lanes) * 4, 8);
-pub const lanes_ptrs_off: usize = lanes_extra_off + 2 * attn_lanes * 8;
+pub const lanes_ptrs_off: usize = lanes_extra_off + 3 * attn_lanes * 8;
 pub const lanes_slot_bytes: usize = attn_lanes * 4 * 8;
 pub const lanes_ptrs: usize = loop.max_attn_slots * lanes_slot_bytes;
 pub const lanes_bytes: usize = lanes_ptrs_off + lanes_ptrs;

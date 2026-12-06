@@ -64,6 +64,7 @@ const Fns = struct {
     wbn_slices_s4: cuda.Function,
     wbn_bf16_s4: cuda.Function,
     tap: cuda.Function, // fn_tap_rows: a drafter's tap of the streams into its ring
+    tap_lanes: cuda.Function, // fn_tap_rows_lanes: device-table multi-lane tap (one launch across all lanes)
     normalize: cuda.Function,
     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
     dense_mix8: cuda.Function, // fn_hc_dense_mix's bits, a warp a 32-column group, eight a block
@@ -207,6 +208,7 @@ pub const Glue = struct {
             .wbn_slices_s4 = try g.hc.function("fn_hc_writeback_norm_slices_s4"),
             .wbn_bf16_s4 = try g.hc.function("fn_hc_writeback_norm_bf16_s4"),
             .tap = try g.hc.function("fn_tap_rows"),
+            .tap_lanes = try g.hc.function("fn_tap_rows_lanes"),
             .normalize = try g.hc.function("fn_hc_normalize"),
             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
             .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
@@ -779,6 +781,16 @@ pub const Glue = struct {
         a.add(ring);
         ints(&a, &.{ ring_rows, width, at, d, ss, mode });
         try go(g.f.tap, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    /// Multi-lane device-table tap across `rows` total batch rows (reads per-lane ring ptrs from `extra[2*32..]`).
+    pub fn tapRowsLanes(g: *const Glue, s: cuda.Stream, h: u64, extra: u64, li: u64, ring_rows: usize, width: usize, at: usize, rows: usize, d: usize, ss: usize, mode: usize) !void {
+        var a: cuda.Args = .{};
+        a.add(h);
+        a.add(extra);
+        a.add(li);
+        ints(&a, &.{ ring_rows, width, at, d, ss, mode });
+        try goPdl(g.f.tap_lanes, s, .{ rows, 1, 1 }, 256, 0, &a, g.route.pdl);
     }
 
     /// hcWriteback then hcNormalize with `scale` into `norm`: vectorized stream-parallel (rows, 4) for MODE 0/4/5 < sms (min 64) + PDL!
