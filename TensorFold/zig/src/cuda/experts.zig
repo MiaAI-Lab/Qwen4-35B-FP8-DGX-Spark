@@ -893,6 +893,7 @@ pub const Nvfp4Experts = struct {
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
+    fact_down_weighted: ?Function = null, // column-major L2-resident weighted direct s.moe_f32 down
     warps: usize = 4,
 
     pub const cols = 32; // output columns a block
@@ -905,6 +906,7 @@ pub const Nvfp4Experts = struct {
         pub const up_relu2 = "_ZN16tf_nvfp4_experts19nvfp4_expert_kernelILi1ELi1ELi4EEEvPK13__nv_bfloat16iiPK5uint4PKfiiPKiSA_SA_Pvifi";
         pub const prompt = [3][:0]const u8{ "tf_nvfp4_prompt_relu2", "tf_nvfp4_prompt_swiglu", "tf_nvfp4_prompt_down" };
         pub const fact = [2][:0]const u8{ "tf_nvfp4_fact_swiglu", "tf_nvfp4_fact_down_f32" };
+        pub const fact_down_weighted: [:0]const u8 = "tf_nvfp4_fact_down_f32_weighted";
         pub const pair_prompt = [2][:0]const u8{ "tf_nvfp4_pair_prompt_swiglu", "tf_nvfp4_pair_prompt_down" };
     };
 
@@ -960,6 +962,9 @@ pub const Nvfp4Experts = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
         }
+        const fdw = try mod.function(symbols.fact_down_weighted);
+        try fdw.allowDynamicShared(prompt_layout.promptSmem(1, fact_wn[1]));
+        e.fact_down_weighted = fdw;
         return e;
     }
 
@@ -1016,6 +1021,11 @@ pub const Nvfp4Experts = struct {
 
     /// The decode form's sums on the prompt tiles (experts_fact.zig).
     pub const runFact = @import("experts_fact.zig").runFact;
+    /// Column-major L2-resident weighted FP32 reduction directly into row-major s.moe_f32 (experts_fact.zig).
+    pub const runFactDownWeighted = @import("experts_fact.zig").runFactDownWeighted;
+    pub fn hasFactDownWeighted(e: *const Nvfp4Experts) bool {
+        return e.fact_down_weighted != null;
+    }
 
     /// Bytes of `count` experts' blocks for n outputs from k inputs: [E][n/32][k/32][parts][144] int32.
     pub fn bytes(count: usize, n: usize, k: usize, parts: usize) usize {

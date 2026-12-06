@@ -123,6 +123,124 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_bf16(const __n
     hc_writeback<5>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, 0, D, S, 0, 1, 1);
 }
 
+// Vectorized uint4/float4 prefill hc_writeback (grid = (rows, D/2048), block = 256; requires 16-byte aligned pointers
+// and D % 2048 == 0). Each warp processes one 256-column slice (32 lanes x 8 consecutive elems) and reproduces the exact
+// bit-identical FP32 FMA branch order AND exact scalar 32-lane XOR-butterfly (16,8,4,2,1) + ascending 8-warp PSS order.
+// H and HOUT are intentionally NOT __restrict__ because in-place (s.h, s.h) is passed.
+template <int MODE>
+__device__ __forceinline__ void hc_writeback_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
+                                                 const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
+                                                 const float* __restrict__ Y, const float* __restrict__ WTS, long long RS, int D,
+                                                 int S, int TOPK, int SLOTS, int WORLD) {
+    const int r = blockIdx.x;
+    const int c = blockIdx.y * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int nc = D / 256;
+    const int d0 = c * 256 + lane * 8;
+    __nv_bfloat162 br2[4];
+    qmm_frag::grid_wait();
+    if constexpr (MODE == 4) {
+        float acc[8];
+        const long long base = static_cast<long long>(r) * D + d0;
+        const float4 a0 = *reinterpret_cast<const float4*>(BR + base);
+        const float4 a1 = *reinterpret_cast<const float4*>(BR + base + 4);
+        acc[0] = a0.x; acc[1] = a0.y; acc[2] = a0.z; acc[3] = a0.w;
+        acc[4] = a1.x; acc[5] = a1.y; acc[6] = a1.z; acc[7] = a1.w;
+        for (int k = 1; k < WORLD; ++k) {
+            const float4 b0 = *reinterpret_cast<const float4*>(BR + k * RS + base);
+            const float4 b1 = *reinterpret_cast<const float4*>(BR + k * RS + base + 4);
+            acc[0] = __fadd_rn(acc[0], b0.x); acc[1] = __fadd_rn(acc[1], b0.y);
+            acc[2] = __fadd_rn(acc[2], b0.z); acc[3] = __fadd_rn(acc[3], b0.w);
+            acc[4] = __fadd_rn(acc[4], b1.x); acc[5] = __fadd_rn(acc[5], b1.y);
+            acc[6] = __fadd_rn(acc[6], b1.z); acc[7] = __fadd_rn(acc[7], b1.w);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) br2[k] = __floats2bfloat162_rn(acc[2 * k], acc[2 * k + 1]);
+    } else if constexpr (MODE == 5) {
+        const uint4 b4 = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(BR) + static_cast<long long>(r) * D + d0);
+        br2[0] = *reinterpret_cast<const __nv_bfloat162*>(&b4.x);
+        br2[1] = *reinterpret_cast<const __nv_bfloat162*>(&b4.y);
+        br2[2] = *reinterpret_cast<const __nv_bfloat162*>(&b4.z);
+        br2[3] = *reinterpret_cast<const __nv_bfloat162*>(&b4.w);
+    } else if constexpr (MODE == 2) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = 0; k <= TOPK; ++k) {
+            const long long at = static_cast<long long>(r) * SLOTS + k;
+            const float w = __ldg(WTS + at);
+            const float4 y0 = *reinterpret_cast<const float4*>(Y + at * D + d0);
+            const float4 y1 = *reinterpret_cast<const float4*>(Y + at * D + d0 + 4);
+            acc[0] = __fmaf_rn(y0.x, w, acc[0]); acc[1] = __fmaf_rn(y0.y, w, acc[1]);
+            acc[2] = __fmaf_rn(y0.z, w, acc[2]); acc[3] = __fmaf_rn(y0.w, w, acc[3]);
+            acc[4] = __fmaf_rn(y1.x, w, acc[4]); acc[5] = __fmaf_rn(y1.y, w, acc[5]);
+            acc[6] = __fmaf_rn(y1.z, w, acc[6]); acc[7] = __fmaf_rn(y1.w, w, acc[7]);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) br2[k] = __floats2bfloat162_rn(acc[2 * k], acc[2 * k + 1]);
+    }
+    for (int s = 0; s < S; ++s) {
+        const float inj_s = (MODE != 0) ? bf(INJ[static_cast<long long>(r) * S + s]) : 0.0f;
+        const long long at = (static_cast<long long>(r) * S + s) * D + d0;
+        const uint4 h4 = *reinterpret_cast<const uint4*>(H + at);
+        const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&h4);
+        uint4 hout4;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&hout4);
+        float sq[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 hf = __bfloat1622float2(hp[k]);
+            float v0 = hf.x, v1 = hf.y;
+            if constexpr (MODE != 0) {
+                const float2 bf2 = __bfloat1622float2(br2[k]);
+                v0 = rbf(__fmaf_rn(bf2.x, inj_s, v0));
+                v1 = rbf(__fmaf_rn(bf2.y, inj_s, v1));
+                op[k] = __floats2bfloat162_rn(v0, v1);
+            }
+            sq[2 * k] = __fmul_rn(v0, v0);
+            sq[2 * k + 1] = __fmul_rn(v1, v1);
+        }
+        if constexpr (MODE != 0) *reinterpret_cast<uint4*>(HOUT + at) = hout4;
+        // Exact 32-element XOR butterfly (offsets 16, 8, 4, 2, 1) across 4 consecutive lanes (t = lane & 3).
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sq[e] = __fadd_rn(sq[e], __shfl_xor_sync(0xffffffffu, sq[e], 2));
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sq[e] = __fadd_rn(sq[e], __shfl_xor_sync(0xffffffffu, sq[e], 1));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) sq[e] = __fadd_rn(sq[e], sq[e + 4]);
+        sq[0] = __fadd_rn(sq[0], sq[2]);
+        sq[1] = __fadd_rn(sq[1], sq[3]);
+        const float wg = __fadd_rn(sq[0], sq[1]);
+        float total = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const float gv = __shfl_sync(0xffffffffu, wg, g * 4);
+            if (lane == 0) total = __fadd_rn(total, gv);
+        }
+        if (lane == 0) PSS[(static_cast<long long>(r) * nc + c) * S + s] = total;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback0_vec(const __nv_bfloat16* H, float* PSS, int D, int S) {
+    hc_writeback_vec<0>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, 0, D, S, 0, 1, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) fn_hc_writeback_moe_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                                          const __nv_bfloat16* INJ, const float* Y,
+                                                                          const float* WTS, int D, int S, int TOPK, int SLOTS) {
+    hc_writeback_vec<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                                             const float* BR, const __nv_bfloat16* INJ,
+                                                                             long long RS, int D, int S, int WORLD) {
+    hc_writeback_vec<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, RS, D, S, 0, 1, WORLD);
+}
+
+extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_bf16_vec(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                                           const __nv_bfloat16* BR, const __nv_bfloat16* INJ,
+                                                                           int D, int S) {
+    hc_writeback_vec<5>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, 0, D, S, 0, 1, 1);
+}
+
 // Warp-vectorized uint4/float4 hc_writeback<MODE> then fn_hc_normalize in one block a row (c = warp, 8 elems/thread).
 template <int MODE, int NC, int S>
 __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,

@@ -58,13 +58,15 @@ __device__ __forceinline__ void inv16_lower(const float (*A)[CS + 1], int r0, __
     }
 }
 
-template <int NK, int NV, bool FUSE_NORM = false>
+template <int NK, int NV, bool FUSE_NORM = false, bool WITH_CUTS = false>
 __device__ __forceinline__ void run(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
         const float* __restrict__ dt_bias, const float* __restrict__ state_in, float* __restrict__ state_out,
         int rows, __nv_bfloat16* __restrict__ ys_out,
-        const __nv_bfloat16* __restrict__ norm_w = nullptr, float eps = 1e-6f) {
+        const __nv_bfloat16* __restrict__ norm_w = nullptr, float eps = 1e-6f,
+        int cut0_row = 0, float* __restrict__ cut0_state = nullptr,
+        int cut1_row = 0, float* __restrict__ cut1_state = nullptr) {
     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     CompactSmem& sm = *reinterpret_cast<CompactSmem*>(smem_raw);
@@ -74,7 +76,6 @@ __device__ __forceinline__ void run(
     const int g8 = lane >> 2, t4 = lane & 3;
     const int wm = warp >> 1, wn = warp & 1;
     const int w2m = warp >> 2, w4n = warp & 3;
-    const int chunks = (rows + CS - 1) / CS;
 
     const float nea = -expf(a_log[hv]);
     const float dtb = dt_bias[hv];
@@ -103,8 +104,13 @@ __device__ __forceinline__ void run(
         S[nt][0] = fa.x; S[nt][1] = fa.y; S[nt][2] = fb.x; S[nt][3] = fb.y;
     }
 
-    for (int ci = 0; ci < chunks; ++ci) {
-        const int r0 = ci * CS, n = min(CS, rows - r0);
+    for (int r0 = 0; r0 < rows; ) {
+        int end = min(rows, r0 + CS);
+        if constexpr (WITH_CUTS) {
+            if (cut0_row > r0 && cut0_row < end) end = cut0_row;
+            if (cut1_row > r0 && cut1_row < end) end = cut1_row;
+        }
+        const int n = end - r0;
         const int n_win = n + TAPS - 1;
         for (int e = tid; e < n_win * (DK / 8); e += 256) {
             const int j = e / (DK / 8), c8 = (e % (DK / 8)) * 8;
@@ -449,7 +455,30 @@ __device__ __forceinline__ void run(
                 mma(S[nt + 1], a, b[2], b[3]);
             }
         }
+        if constexpr (WITH_CUTS) {
+            // Both blockIdx.y halves (v0 = 0 and v0 = 64) store their disjoint 64-row state slices independently.
+            // Check cut0 and cut1 separately (not else-if) so duplicate cuts (cut0 == cut1) populate both destinations.
+            if (cut0_row == end && cut0_state != nullptr) {
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const int col = wn * 64 + nt * 8 + 2 * t4;
+                    const int r_a = v0 + wm * 16 + g8;
+                    *reinterpret_cast<float2*>(cut0_state + sbase + (size_t)r_a * DK + col) = make_float2(S[nt][0], S[nt][1]);
+                    *reinterpret_cast<float2*>(cut0_state + sbase + (size_t)(r_a + 8) * DK + col) = make_float2(S[nt][2], S[nt][3]);
+                }
+            }
+            if (cut1_row == end && cut1_state != nullptr) {
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const int col = wn * 64 + nt * 8 + 2 * t4;
+                    const int r_a = v0 + wm * 16 + g8;
+                    *reinterpret_cast<float2*>(cut1_state + sbase + (size_t)r_a * DK + col) = make_float2(S[nt][0], S[nt][1]);
+                    *reinterpret_cast<float2*>(cut1_state + sbase + (size_t)(r_a + 8) * DK + col) = make_float2(S[nt][2], S[nt][3]);
+                }
+            }
+        }
         __syncthreads();
+        r0 = end;
     }
 
 #pragma unroll
@@ -468,6 +497,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) fn_gdn_wy(
         const float* __restrict__ dt_bias, const float* __restrict__ state_in, float* __restrict__ state_out,
         int rows, __nv_bfloat16* __restrict__ ys_out) {
     gdn_wy::run<16, 32>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) fn_gdn_wy_cuts(
+        const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+        const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log,
+        const float* __restrict__ dt_bias, const float* __restrict__ state_in, float* __restrict__ state_out,
+        int rows, __nv_bfloat16* __restrict__ ys_out,
+        int cut0_row, float* __restrict__ cut0_state,
+        int cut1_row, float* __restrict__ cut1_state) {
+    gdn_wy::run<16, 32, false, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, ys_out, nullptr, 1e-6f,
+                                     cut0_row, cut0_state, cut1_row, cut1_state);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) fn_gdn_wy_h8(

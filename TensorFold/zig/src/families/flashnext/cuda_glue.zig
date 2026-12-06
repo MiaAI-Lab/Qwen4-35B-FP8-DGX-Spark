@@ -53,6 +53,11 @@ const Fns = struct {
     wb_moe: cuda.Function,
     wb_slices: cuda.Function,
     wb_bf16: cuda.Function,
+    // vectorized uint4/float4 prefill writebacks (grid=(rows, dims/2048), bit-identical HOUT and PSS)
+    wb0_vec: cuda.Function,
+    wb_moe_vec: cuda.Function,
+    wb_slices_vec: cuda.Function,
+    wb_bf16_vec: cuda.Function,
     // each writeback with fn_hc_normalize in one block a row (2048 columns, 4 streams): the same bits
     wbn0: cuda.Function,
     wbn_moe: cuda.Function,
@@ -199,6 +204,10 @@ pub const Glue = struct {
             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
             .wb_slices = try g.hc.function("fn_hc_writeback_slices"),
             .wb_bf16 = try g.hc.function("fn_hc_writeback_bf16"),
+            .wb0_vec = try g.hc.function("fn_hc_writeback0_vec"),
+            .wb_moe_vec = try g.hc.function("fn_hc_writeback_moe_vec"),
+            .wb_slices_vec = try g.hc.function("fn_hc_writeback_slices_vec"),
+            .wb_bf16_vec = try g.hc.function("fn_hc_writeback_bf16_vec"),
             .wbn0 = try g.hc.function("fn_hc_writeback_norm0"),
             .wbn_moe = try g.hc.function("fn_hc_writeback_norm_moe"),
             .wbn_slices = try g.hc.function("fn_hc_writeback_norm_slices"),
@@ -830,32 +839,41 @@ pub const Glue = struct {
         }
     }
 
-    /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices.
+    /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices; 5: bf16 branch.
     pub fn hcWriteback(g: *const Glue, s: cuda.Stream, h: u64, hout: u64, pss: u64, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, rows: usize, dims: usize, streams: usize, mode: usize, topk: usize, slots: usize, world: usize) !void {
         if (dims % 256 != 0 or streams > 8) return error.RowShape;
         var a: cuda.Args = .{};
-        const grid: [3]usize = .{ rows, dims / 256, 1 };
+        const aligned_h = (h & 15) == 0 and (mode == 0 or (hout & 15) == 0);
+        const aligned_src = switch (mode) {
+            0 => true,
+            2 => (y & 15) == 0,
+            4 => (branch & 15) == 0 and (world <= 1 or (rs & 3) == 0),
+            5 => (branch & 15) == 0,
+            else => false,
+        };
+        const use_vec = dims % 2048 == 0 and aligned_h and aligned_src;
+        const grid: [3]usize = if (use_vec) .{ rows, dims / 2048, 1 } else .{ rows, dims / 256, 1 };
         switch (mode) {
             0 => {
                 ptrs(&a, &.{ h, pss });
                 ints(&a, &.{ dims, streams });
-                try go(g.f.wb0, s, grid, 256, 0, &a);
+                try go(if (use_vec) g.f.wb0_vec else g.f.wb0, s, grid, 256, 0, &a);
             },
             2 => {
                 ptrs(&a, &.{ h, hout, pss, inj, y, wts });
                 ints(&a, &.{ dims, streams, topk, slots });
-                try go(g.f.wb_moe, s, grid, 256, 0, &a);
+                try go(if (use_vec) g.f.wb_moe_vec else g.f.wb_moe, s, grid, 256, 0, &a);
             },
             4 => {
                 ptrs(&a, &.{ h, hout, pss, branch, inj });
                 a.add(@as(i64, @intCast(rs)));
                 ints(&a, &.{ dims, streams, world });
-                try go(g.f.wb_slices, s, grid, 256, 0, &a);
+                try go(if (use_vec) g.f.wb_slices_vec else g.f.wb_slices, s, grid, 256, 0, &a);
             },
             5 => {
                 ptrs(&a, &.{ h, hout, pss, branch, inj });
                 ints(&a, &.{ dims, streams });
-                try go(g.f.wb_bf16, s, grid, 256, 0, &a);
+                try go(if (use_vec) g.f.wb_bf16_vec else g.f.wb_bf16, s, grid, 256, 0, &a);
             },
             else => return error.RowShape,
         }

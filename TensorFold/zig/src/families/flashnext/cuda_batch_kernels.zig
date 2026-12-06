@@ -23,6 +23,7 @@ pub const Gdn = struct {
     fused: cuda.Function,
     /// Chunked WY Tensor-Core GDN prefill (2 CTAs/head, 49,152 B SMEM, BF16 ys_out).
     wy: cuda.Function,
+    wy_cuts: ?cuda.Function = null, // cut-aware WY Tensor-Core GDN prefill (full heads, handles unaligned snapshot cuts)
     /// Chunked WY Tensor-Core GDN prefill + 2-CTA Cluster DSMEM fused gated RMSNorm (0 ys_out roundtrip).
     wy_norm: cuda.Function,
     /// 3-stage parallel WY GDN prefill (TP2/TP4 high-SM utilization + fused gated RMSNorm).
@@ -55,10 +56,11 @@ pub const Gdn = struct {
 
     fn load(m: cuda.Module, comptime suffix: [:0]const u8) !Gdn {
         var g: Gdn = undefined;
+        g.wy_cuts = null;
         g.wy3_recur_c2 = null;
         g.norm_bf16_shift = null;
         inline for (@typeInfo(Gdn).@"struct".field_names) |name| {
-            if (comptime std.mem.eql(u8, name, "wy3_recur_c2") or std.mem.eql(u8, name, "norm_bf16_shift")) continue;
+            if (comptime std.mem.eql(u8, name, "wy_cuts") or std.mem.eql(u8, name, "wy3_recur_c2") or std.mem.eql(u8, name, "norm_bf16_shift")) continue;
             @field(g, name) = try m.function(symbol(name, suffix));
         }
         try g.chain_tpr.allowDynamicShared(chain_tpr_smem);
@@ -75,6 +77,10 @@ pub const Gdn = struct {
             } else |_| {}
         }
         if (comptime std.mem.eql(u8, suffix, "")) {
+            if (m.function("fn_gdn_wy_cuts")) |f| {
+                try f.allowDynamicShared(gdn_wy_smem);
+                g.wy_cuts = f;
+            } else |_| {}
             g.norm_bf16_shift = m.function("fn_gdn_norm_bf16_shift") catch null;
         }
         return g;

@@ -31,3 +31,26 @@ pub fn runFact(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, 
     const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = Nvfp4Experts.promptSmem(if (gate) 2 else 1, wn) };
     try launch_.launch(e.fact_fns[fi], cfg, s, &a);
 }
+
+/// Column-major L2-resident weighted FP32 down reduction directly into row-major `out` (s.moe_f32 [rows, dims]).
+/// Keeps `in_slots = 0` for pair-indexed `in.x` (s.moe_act) and passes `out_slots` separately for `(pair / out_slots) * dims`.
+pub fn runFactDownWeighted(e: *const Nvfp4Experts, s: Stream, in: Rows, l: Layer, p: Plan, wts: u64, out: u64, out_slots: usize, items: usize, skip: i32) !void {
+    const f = e.fact_down_weighted orelse return error.EpilogueNotBuilt;
+    if (items < 1 or out_slots == 0) return;
+    const nb = l.dims / Nvfp4Experts.cols;
+    var a: launch_.Args = .{};
+    a.add(in.x);
+    a.add(@as(i32, @intCast(in.stride)));
+    a.add(@as(i32, 0)); // in_slots = 0: pair-indexed s.moe_act
+    a.add(l.down);
+    a.add(l.down_scale);
+    a.add(@as(i32, @intCast(l.width / 32)));
+    a.add(@as(i32, @intCast(nb)));
+    for ([_]u64{ p.items, p.counts, p.members, wts, out }) |v| a.add(v);
+    a.add(@as(i32, @intCast(out_slots)));
+    a.add(@as(i32, @intCast(l.dims)));
+    a.add(skip);
+    const wn = Nvfp4Experts.fact_wn[1];
+    const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = Nvfp4Experts.promptSmem(1, wn) };
+    try launch_.launch(f, cfg, s, &a);
+}

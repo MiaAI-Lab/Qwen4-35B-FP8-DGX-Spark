@@ -345,10 +345,12 @@ pub fn Pass(comptime Tri: type) type {
             const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
             const cuts = try marks.cuts(self, li, fused);
             if (fused and keep.log != 0) return error.UnexpectedTensor;
-            const use_wy = fused and n >= 64 and cuts[0].row == 0 and cuts[1].row == 0;
+            const has_cuts = cuts[0].row != 0 or cuts[1].row != 0;
+            const use_wy_cuts = fused and has_cuts and self.hooks.prompt and n >= self.k.forms.fact_rows and h.nv == gdn.nv and g.wy_cuts != null;
+            const use_wy = fused and n >= 64 and (!has_cuts or use_wy_cuts);
             const wy3_need = ((n + 31) / 32) * h.nv * parts.gdn_wy3_slot_bytes;
             const wy3_ok = (h.nv <= 16 and n >= 64) or (self.k.sms >= 96 and n >= 256);
-            const use_wy3 = fused and cuts[0].row == 0 and cuts[1].row == 0 and wy3_ok and wy3_need <= s.cap * s.slots * dims * 4;
+            const use_wy3 = fused and !has_cuts and wy3_ok and wy3_need <= s.cap * s.slots * dims * 4;
             const use_wy_norm = false; // 2-CTA cluster DSMEM regressed GB10 prefill vs 64-reg fn_gdn_wy + fn_gdn_norm_bf16
             // Fuse keep.proj[0..cd] + keep.hist into fn_gdn_front_log_keep on CONC_1 MTP (-60 D2D copies/step + repairs gdn_proj->front PDL!).
             const fuse_front_keep = self.lanes.len == 0 and !fused and keep.log != 0 and
@@ -392,7 +394,11 @@ pub fn Pass(comptime Tri: type) type {
             } else if (use_wy) {
                 const st = self.seq.state[li].ptr;
                 const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
-                try gdn_fused.launchWy(g.wy, self.stream, in, n, s.ys);
+                if (use_wy_cuts) {
+                    try gdn_fused.launchWyCuts(g.wy_cuts.?, self.stream, in, n, s.ys);
+                } else {
+                    try gdn_fused.launchWy(g.wy, self.stream, in, n, s.ys);
+                }
             } else if (fused) {
                 // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
                 const st = self.seq.state[li].ptr;
@@ -708,7 +714,11 @@ pub fn Pass(comptime Tri: type) type {
                     if (self.tri.own) |glue| {
                         const sx = self.s.side.?;
                         const owned = &native.experts;
-                        const ptile: usize = self.k.fp8.promptTileFor(n);
+                        const ptile: usize = switch (owned.format) {
+                            .fp8g => self.k.fp8.promptTileFor(n),
+                            .nvfp4 => @import("cuda_nvfp4_tile.zig").size(self.k, n),
+                            else => unreachable,
+                        };
                         const use_ep_fused = self.k.router.hasEp();
                         try sx.fork.record(self.stream);
                         try sx.stream.wait(sx.fork);

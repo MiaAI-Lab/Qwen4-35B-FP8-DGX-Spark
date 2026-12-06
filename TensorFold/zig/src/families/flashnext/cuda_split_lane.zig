@@ -20,6 +20,21 @@ fn outOpt(self: anytype, x: u64, xs: u64, lw: *const Layer, reuse_quant: bool) !
     const s = self.s;
     const n = self.rows;
     const cut = lw.dense_cut orelse {
+        // Single-rank (world == 1) prompt out_proj/o_proj: round once to BF16 straight into s.branch (MODE=5),
+        // bit-identical to .f32 -> MODE=4 (sl.count == 1) while saving 2x branch DRAM traffic (strict Red1 X1 gate).
+        if (comptime @hasField(@TypeOf(self.*), "out_bf16") and @hasField(@TypeOf(self.*), "hooks")) {
+            if (self.m.collective == null and self.hooks.prompt and n >= self.k.forms.fact_rows and s.branch != 0) {
+                if (lw.out.native) |native| {
+                    if (reuse_quant) {
+                        try self.k.nativeMatmulReuse(self.stream, x, lw.out.k, n, native, s.branch, s.native_part, .bf16);
+                    } else {
+                        try self.k.nativeMatmul(self.stream, x, lw.out.k, n, native, s.branch, s.native_part, .bf16);
+                    }
+                    self.out_bf16 = true;
+                    return 1;
+                }
+            }
+        }
         if (reuse_quant) {
             if (lw.out.native) |native| {
                 try self.k.nativeMatmulReuse(self.stream, x, lw.out.k, n, native, s.part, s.native_part, .f32);

@@ -1,4 +1,5 @@
 //! The MoE pass's native experts: NVFP4 or block-FP8 pairs (whole experts a rank at --tp), shared on rank 0, rank sum.
+const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const mixed = @import("cuda_mixed_experts.zig");
@@ -29,11 +30,30 @@ pub fn earlySideFork(self: anytype, native: *const mixed.Owned, n: usize) !bool 
     return true;
 }
 
-/// Whether prefill MoE can overlap routerMany + topkMany + routeEp on s.side.stream behind shared_gu_swiglu + quantK128.
+/// TF_FLASHNEXT_NVFP4_DIRECT=0 forces exact ordered FP32 s.y accumulation on NVFP4 prefill (default 1: col-major direct s.moe_f32).
+pub fn nvfp4DirectOn() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_NVFP4_DIRECT", true) catch true;
+}
+
+/// Strict Red1 X1 guardrail: NVFP4 direct s.moe_f32 prefill activates ONLY on true prompt passes (never wide verify windows).
+pub fn isNvfp4Direct(self: anytype, native: *const mixed.Owned, n: usize) bool {
+    return native.experts.format == .nvfp4 and
+        native.world == 1 and
+        self.hooks.prompt and
+        nvfp4_tile.size(self.k, n) != 16 and
+        nvfp4DirectOn() and
+        self.k.nvfp4.hasFactDownWeighted();
+}
+
+/// Whether prefill MoE can overlap routerMany + topkMany + routeEp on s.side.stream behind shared_gu_swiglu (+ quantK128 for fp8g).
 pub fn canPrefillSideRoute(self: anytype, native: *const mixed.Owned, n: usize, keep_ids: u64, keep_wts: u64) bool {
-    if (native.tfq5 != null or native.tfq3 != null or native.experts.format != .fp8g) return false;
+    if (native.tfq5 != null or native.tfq3 != null) return false;
     if (keep_ids != 0 or keep_wts != 0 or self.s.side == null) return false;
-    return if (native.world != 1) (n >= 256 or self.hooks.prompt) else (nvfp4_tile.size(self.k, n) != 16);
+    return switch (native.experts.format) {
+        .fp8g => if (native.world != 1) (n >= 256 or self.hooks.prompt) else (nvfp4_tile.size(self.k, n) != 16),
+        .nvfp4 => isNvfp4Direct(self, native, n),
+        else => false,
+    };
 }
 
 /// Whether decode MoE can fuse topk + small EP plan (+ optional clear_buf) in 1 launch (eliminates 40 launches/step!).
@@ -127,17 +147,60 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs: 
     const skip: i32 = @intCast(owned.count);
     const use_ep_fused = native.world != 1 and self.k.router.hasEp();
     const picks = if (native.world == 1 or use_ep_fused) s.picks else try ownPicks(self, s.picks, s.picks_ep, pairs, owned.first, owned.count);
-    // .fp8g uses direct weighted s.moe_f32 accumulation on prompt (n>=64) and TP2/TP4 decode (feeds fused IPC AR),
-    // while keeping TP1 (GB10) decode on zero-atomic s.y + shared.fork (avoids LPDDR5X L2 atomicAdd contention + memsets).
-    const fp8_direct = owned.format == .fp8g and (native.world != 1 or nvfp4_tile.size(self.k, n) != 16);
-    const side = if (fp8_direct) null else if (side_forked) self.s.side else try shared.fork(self, native, n);
-    if (!fp8_direct and zs.clearsY(native.world, native.rank)) {
+    // .fp8g uses direct weighted s.moe_f32 accumulation on prompt (n>=64) and TP2/TP4 decode (feeds fused IPC AR);
+    // .nvfp4 uses column-major L2-resident direct s.moe_f32 strictly on world==1 true prompt passes (Red1 X1).
+    const nvfp4_direct = isNvfp4Direct(self, native, n);
+    const direct_moe_f32 = (owned.format == .fp8g and (native.world != 1 or nvfp4_tile.size(self.k, n) != 16)) or nvfp4_direct;
+    const side = if (direct_moe_f32) null else if (side_forked) self.s.side else try shared.fork(self, native, n);
+    if (!direct_moe_f32 and zs.clearsY(native.world, native.rank)) {
         const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;
         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.y, 0, y_bytes, self.stream.handle), "cuMemsetD8Async");
     }
     switch (owned.format) {
         .nvfp4 => {
             const pt = nvfp4_tile.size(self.k, n);
+            if (nvfp4_direct) {
+                std.debug.assert(pt != 16);
+                const shared_split = @import("cuda_shared_split.zig");
+                const do_shared = native.split_shared or native.rank == 0;
+                if (routed_on_side) {
+                    // Red1-Neon s.wts guardrail: overlap ONLY runGu (reads s.mixed only), wait(sx.join), then runDownWeighted (reads s.wts).
+                    var shared_from_q = false;
+                    if (do_shared) {
+                        shared_from_q = try shared_split.runGu(self, native, n, false);
+                    }
+                    if (self.s.side) |sx| try self.stream.wait(sx.join);
+                    if (do_shared) {
+                        try shared_split.runDownWeighted(self, native, n, shared_from_q);
+                    } else {
+                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, n * dims * 4, self.stream.handle), "cuMemsetD8Async");
+                    }
+                } else {
+                    if (self.s.side) |sx| {
+                        try sx.fork.record(self.stream);
+                        try sx.stream.wait(sx.fork);
+                        if (self.k.router.hasEp()) try self.k.router.routeEp(sx.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(sx.stream, picks, pairs, e, pt, plan);
+                        try sx.join.record(sx.stream);
+                    }
+                    if (do_shared) {
+                        try shared_split.runOutWeighted(self, native, n, false);
+                    } else {
+                        try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, n * dims * 4, self.stream.handle), "cuMemsetD8Async");
+                    }
+                    if (self.s.side) |sx| {
+                        try self.stream.wait(sx.join);
+                    } else if (self.k.router.hasEp()) {
+                        try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan);
+                    } else {
+                        try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                    }
+                }
+                const items = cuda.grouped.maxItems(pairs, e, pt);
+                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                try self.k.nvfp4.runFactDownWeighted(self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.wts, s.moe_f32, s.slots, items, skip);
+                self.pending_f32 = true;
+                return;
+            }
             if (use_ep_fused) try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
             const items = cuda.grouped.maxItems(pairs, e, pt);
             try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);

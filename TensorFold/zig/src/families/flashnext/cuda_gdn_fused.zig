@@ -44,6 +44,19 @@ pub fn launchWy(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, ys: 
     try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv, .y = 2 }, .block = .{ .x = 256 }, .shared = parts.gdn_wy_smem }, stream, &a);
 }
 
+/// Cut-aware chunked WY Tensor-Core GDN prefill supporting up to two arbitrary (including unaligned) snapshot cuts.
+pub fn launchWyCuts(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, ys: u64) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, in.state, in.state_out }) |v| a.add(v);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(ys);
+    for (in.cuts) |c| {
+        a.add(@as(c_int, @intCast(c.row)));
+        a.add(c.state);
+    }
+    try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv, .y = 2 }, .block = .{ .x = 256 }, .shared = parts.gdn_wy_smem }, stream, &a);
+}
+
 /// Chunked WY Tensor-Core GDN prefill + 2-CTA Cluster DSMEM fused gated RMSNorm (eliminates ys_out + norm_bf16).
 pub fn launchWyNorm(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u64) !void {
     var a: cuda.Args = .{};

@@ -300,6 +300,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_W2_G1", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 2 G1 DFlash2 shared pricing, device-lane taps, bucketed row snapping, and block=8 head pruning; default 1)" },
+    .{ .name = "TF_FLASHNEXT_NVFP4_DIRECT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1 enables Wave 2 G2 column-major L2-resident direct s.moe_f32 NVFP4 prefill; 0 falls back to exact ordered s.y; default 1)" },
     .{ .name = "TF_FLASHNEXT_DENSE_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_FLASHNEXT_HC_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default follows TF_FLASHNEXT_DENSE_FP8)" },
     .{ .name = "TF_FLASHNEXT_HEAD_FP8", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },

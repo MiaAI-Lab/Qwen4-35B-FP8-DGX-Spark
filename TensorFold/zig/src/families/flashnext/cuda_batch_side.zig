@@ -26,6 +26,7 @@ pub const Side = struct {
     }
 
     pub fn deinit(x: *Side) void {
+        x.stream.synchronize() catch {};
         x.join.deinit();
         x.fork.deinit();
         x.stream.deinit();
