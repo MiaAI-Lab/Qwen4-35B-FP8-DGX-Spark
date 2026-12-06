@@ -90,6 +90,7 @@ pub fn wrap(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, loaded: 
         problem.* = try std.fmt.allocPrint(a, "the drafter {s} cannot attach to this model ({s})", .{ dir, @errorName(e) });
         return null;
     };
+    h.drafted.first_rows = loaded.backend.vtable.first_row != null;
     drafted_initialized = true;
     s.source = .{ .kind = opened.drafter.kind, .name = o.drafter_name orelse dir };
     s.backend = h.drafted.backend();
@@ -153,4 +154,91 @@ test "--mtp-drafts 0 reaches drafter selection so an MTP refusal does not suppre
     const served = (try wrap(F, arena.allocator(), std.testing.allocator, std.testing.io, loaded, o, &problem)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(called);
     try std.testing.expect(served.held == null);
+}
+
+test "--drafter: preserves target first_row (OpenAI logprobs) iff the target backend implements it" {
+    const Dummy = struct {
+        fn prefill(_: *anyopaque, _: *lanes.Stream) anyerror!void {}
+        fn first(_: *anyopaque, _: *lanes.Stream, _: u64) anyerror!u64 {
+            return 0;
+        }
+        fn queue(_: *anyopaque, _: *lanes.Stream, _: lanes.backend.Feed, _: u64) anyerror!u64 {
+            return 0;
+        }
+        fn read(_: *anyopaque, _: u64) anyerror!u32 {
+            return 0;
+        }
+        fn verify(_: *anyopaque, _: []const lanes.backend.Window, _: []lanes.backend.Verified) anyerror!void {}
+        fn keep(_: *anyopaque, _: []const lanes.backend.Window, _: []const []const u32) anyerror!void {}
+        fn draft(_: *anyopaque, _: []const lanes.backend.DraftRequest) anyerror!void {}
+        fn release(_: *anyopaque, _: *lanes.Stream) void {}
+        fn firstRow(_: *anyopaque, _: *lanes.Stream) anyerror!lanes.logprob.Row {
+            return .{ .token = 7, .logprob = -0.25, .count = 0 };
+        }
+        fn dTaps(_: *anyopaque) []const u32 {
+            return &.{};
+        }
+        fn dFacts(_: *anyopaque) lanes.drafter.Facts {
+            return .{ .depth = 4, .step_ms = 1.0 };
+        }
+        fn dOpen(_: *anyopaque, _: *lanes.Stream) anyerror!void {}
+        fn dAbsorb(_: *anyopaque, _: []const lanes.drafter.Absorb) anyerror!void {}
+        fn dHold(_: *anyopaque, _: []const lanes.drafter.Hold) anyerror!void {}
+        fn dHeld(_: *anyopaque, _: []const *lanes.Stream, _: []const []u32) anyerror!void {}
+        fn dRelease(_: *anyopaque, _: *lanes.Stream) void {}
+        fn close(_: *anyopaque) void {}
+        fn reserve(_: *anyopaque, _: u32) anyerror!void {}
+    };
+    const d_vt: lanes.drafter.Drafter.VTable = .{
+        .taps = Dummy.dTaps,
+        .facts = Dummy.dFacts,
+        .open = Dummy.dOpen,
+        .absorb = Dummy.dAbsorb,
+        .hold = Dummy.dHold,
+        .held = Dummy.dHeld,
+        .release = Dummy.dRelease,
+    };
+    const Opened = struct {
+        drafter: lanes.drafter.Drafter,
+        ctx: *anyopaque,
+        close: *const fn (*anyopaque) void,
+        reserve: *const fn (*anyopaque, u32) anyerror!void,
+    };
+    var tag: u8 = 0;
+    const F = struct {
+        pub const model_type = "test_lp";
+        var vt_ref: *const lanes.drafter.Drafter.VTable = undefined;
+        pub fn openDrafter(_: Allocator, _: std.Io, p: *anyopaque, _: []const u8, _: u8) !Opened {
+            return .{ .drafter = .{ .kind = "DFlash2", .ptr = p, .vtable = vt_ref }, .ctx = p, .close = Dummy.close, .reserve = Dummy.reserve };
+        }
+    };
+    F.vt_ref = &d_vt;
+    const base_vt: lanes.backend.Backend.VTable = .{
+        .prefill = Dummy.prefill,
+        .first = Dummy.first,
+        .queue = Dummy.queue,
+        .read = Dummy.read,
+        .verify = Dummy.verify,
+        .keep = Dummy.keep,
+        .draft = Dummy.draft,
+        .release = Dummy.release,
+    };
+    var with_lp_vt = base_vt;
+    with_lp_vt.first_row = Dummy.firstRow;
+    const Loaded = struct { backend: lanes.backend.Backend, facts: lanes.Model, stream_bytes: usize, ctx: *anyopaque };
+    const o: api.Open = .{ .dir = "target", .model_type = F.model_type, .drafter = "dflash" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var problem: []const u8 = "";
+
+    var s_no = (try wrap(F, arena.allocator(), std.testing.allocator, std.testing.io, Loaded{ .backend = .{ .ptr = &tag, .vtable = &base_vt }, .facts = .{}, .stream_bytes = 0, .ctx = &tag }, o, &problem)) orelse return error.TestUnexpectedResult;
+    defer s_no.close(std.testing.allocator);
+    try std.testing.expect(s_no.backend.vtable.first_row == null);
+
+    var s_yes = (try wrap(F, arena.allocator(), std.testing.allocator, std.testing.io, Loaded{ .backend = .{ .ptr = &tag, .vtable = &with_lp_vt }, .facts = .{}, .stream_bytes = 0, .ctx = &tag }, o, &problem)) orelse return error.TestUnexpectedResult;
+    defer s_yes.close(std.testing.allocator);
+    try std.testing.expect(s_yes.backend.vtable.first_row != null);
+    var st: lanes.Stream = undefined;
+    const row = try s_yes.backend.firstRow(&st);
+    try std.testing.expectEqual(@as(u32, 7), row.token);
 }
