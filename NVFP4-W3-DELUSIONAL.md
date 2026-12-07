@@ -1,11 +1,11 @@
 # Qwen4-35B-A3B NVFP4 (`w3-delusional`) for 1x DGX Spark / ASUS Ascent GX10
 
-Optimized single-node GB10 (`sm_121`, 128 GB) branch built on top of `MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark` (`7d12c29`) with patches `0001–0009` applied in `TensorFold/` and `start.sh`.
+Optimized single-node GB10 (`sm_121`, 128 GB) configuration and `TensorFold` / `start.sh` improvements for `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`.
 
 ## Quickstart (on any DGX Spark / ASUS Ascent GX10)
 
 ```bash
-git clone -b w3-delusional https://github.com/aleka07/Qwen4-35B-FP8-DGX-Spark.git
+git clone https://github.com/MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark.git
 cd Qwen4-35B-FP8-DGX-Spark
 
 # 1. Build the patched TensorFold image (tensorfold:source)
