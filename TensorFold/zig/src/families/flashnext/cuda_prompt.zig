@@ -184,8 +184,14 @@ pub const Engine = struct {
         if (head_tensor.dtype == .bf16) {
             if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
             const head_src = if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor;
+            const head_fp4 = @import("cuda_projection_load.zig").headFp4Enabled();
             const head_fp8 = @import("sys").environment.read(bool, "TF_FLASHNEXT_HEAD_FP8", false) catch false;
-            e.head_q = if (head_fp8) try @import("cuda_projection.zig").denseFp8g(gpa, driver, head_src) else try @import("cuda_projection.zig").dense(gpa, driver, head_src);
+            e.head_q = if (head_fp4)
+                try @import("cuda_projection.zig").denseNvfp4(gpa, driver, head_src)
+            else if (head_fp8)
+                try @import("cuda_projection.zig").denseFp8g(gpa, driver, head_src)
+            else
+                try @import("cuda_projection.zig").dense(gpa, driver, head_src);
         } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
             e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
@@ -226,6 +232,26 @@ pub const Engine = struct {
         e.heads = e.layers[0].heads;
         for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
         if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
+        {
+            const pl = @import("cuda_projection_load.zig");
+            if (pl.gdnFp4Enabled() or pl.sharedFp4Enabled() or pl.qsaFp4Enabled() or pl.headFp4Enabled()) {
+                var dual_b: u64 = e.head_q.dualBytes();
+                for (e.layers[0..e.n_layers]) |l| {
+                    dual_b += l.proj.dualBytes() + l.out.dualBytes();
+                    if (l.native_experts) |ne| {
+                        for (ne.shared) |sh| dual_b += sh.dualBytes();
+                        if (ne.shared_gu) |gu| dual_b += gu.dualBytes();
+                    }
+                }
+                std.log.info("flashnext: G5 NVFP4 active (gdn={} shared={} qsa={} head={}), dual .fp8g prefill copies={d:.1} MiB", .{
+                    pl.gdnFp4Enabled(),
+                    pl.sharedFp4Enabled(),
+                    pl.qsaFp4Enabled(),
+                    pl.headFp4Enabled(),
+                    @as(f64, @floatFromInt(dual_b)) / (1024.0 * 1024.0),
+                });
+            }
+        }
         e.store.loaded(); // every layer is on the device: no pinned staging, borrowed plane or open shard while serving
         e.ngram = try ple.Ngram.init(gpa, io, e.model_dir);
         errdefer e.ngram.deinit();

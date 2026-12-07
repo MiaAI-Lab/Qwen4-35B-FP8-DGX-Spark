@@ -144,6 +144,8 @@ pub fn Namespace(comptime Tri: type) type {
             /// Kept states its current prompt chunk fills on the way, until the cache takes them
             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
             taps: ?cuda.DeviceBuffer = null, // an external drafter's tap ring (cuda_lanes_taps.zig)
+            /// First drawn token from the prompt's last row, used by `firstRowFn` when OpenAI `logprobs` is requested.
+            first_token: u32 = 0,
         };
 
         const Parts = @import("cuda_lane_parts.zig").Parts;
@@ -223,6 +225,7 @@ pub fn Namespace(comptime Tri: type) type {
                     .tree = treeFn,
                     .probabilities = probabilitiesFn,
                     .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,
+                    .first_row = firstRowFn,
                     .first_masked = firstMaskedFn,
                     .prepare_features = lane_taps.prepare,
                     .features = lane_taps.features,
@@ -428,11 +431,38 @@ pub fn Namespace(comptime Tri: type) type {
             if (of(ptr).lanes.getPtr(s)) |l| if (l.filled) |at| s.keepInterruptedPrefill(@intCast(at));
         }
 
+        /// Build a `lanes.logprob.Row` from raw unmasked little-endian BF16 logit bytes (zero-copy when 2-byte aligned on LE).
+        pub fn bf16BytesRow(gpa: std.mem.Allocator, raw: []const u8, pick: u32, count: u8) !lanes.logprob.Row {
+            if (raw.len < 2 or raw.len % 2 != 0) return error.UnexpectedTensor;
+            const vocab = raw.len / 2;
+            if (pick >= vocab) return error.UnexpectedTensor;
+            if (comptime @import("builtin").cpu.arch.endian() == .little) {
+                if (@intFromPtr(raw.ptr) % @alignOf(u16) == 0) {
+                    const aligned: []align(@alignOf(u16)) const u8 = @alignCast(raw);
+                    return lanes.logprob.bf16Row(std.mem.bytesAsSlice(u16, aligned), pick, count);
+                }
+            }
+            const row = try gpa.alloc(u16, vocab);
+            defer gpa.free(row);
+            for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, raw[2 * i ..][0..2], .little);
+            return lanes.logprob.bf16Row(row, pick, count);
+        }
+
         fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
-            return self.take(try self.tokenAt(&l.seq, s, position, &.{}));
+            const tok = try self.tokenAt(&l.seq, s, position, &.{});
+            l.first_token = tok;
+            return self.take(tok);
+        }
+
+        /// The first token's raw unmasked logprob row from the prompt's last row (called only when `s.logprobs != null`).
+        fn firstRowFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!lanes.logprob.Row {
+            const self = of(ptr);
+            const l = try self.lane(s);
+            if (l.filled != null) return error.PositionMismatch;
+            return bf16BytesRow(self.gpa, l.seq.logits[0 .. prompt.vocabulary * 2], l.first_token, s.logprobs orelse 0);
         }
 
         /// The first token drawn among `mask`'s allowed tokens (structured output), from the prompt's last row.
@@ -440,7 +470,9 @@ pub fn Namespace(comptime Tri: type) type {
             const self = of(ptr);
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
-            return self.take(try self.tokenAt(&l.seq, s, position, mask));
+            const tok = try self.tokenAt(&l.seq, s, position, mask);
+            l.first_token = tok;
+            return self.take(tok);
         }
 
         fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
@@ -508,7 +540,13 @@ pub fn Namespace(comptime Tri: type) type {
                 const n = @min(round_streams, plain - at);
                 if (self.ranks) |r| try r.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr) else try self.engine.round(Tri, self.tri(), seqs[at..][0..n], ids[at..][0..n], self.logits.ptr);
             }
-            for (seqs[0..plain], at_window[0..plain]) |q, wi| out[wi].sampled[0] = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
+            for (seqs[0..plain], at_window[0..plain]) |q, wi| {
+                const tok = try self.tokenAt(q, windows[wi].stream, windows[wi].positions[0], windows[wi].masks);
+                out[wi].sampled[0] = tok;
+                if (out[wi].rows.len > 0) {
+                    out[wi].rows[0] = try bf16BytesRow(self.gpa, q.logits[0 .. prompt.vocabulary * 2], tok, windows[wi].stream.logprobs orelse 0);
+                }
+            }
         }
 
         /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
@@ -604,6 +642,41 @@ pub fn Namespace(comptime Tri: type) type {
             _ = @import("cuda_lanes_admission_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
+        }
+
+        test "flashnext logprobs: backend advertises first_row and bf16BytesRow matches oracle (aligned, unaligned, ties, forced)" {
+            var self: Cuda = undefined;
+            self.head = null;
+            self.ranks = null;
+            try std.testing.expect(self.backend().vtable.first_row != null);
+            self.ranks = @ptrFromInt(16);
+            try std.testing.expect(self.backend().vtable.first_row != null);
+
+            var words: [40]u16 = undefined;
+            for (&words, 0..) |*w, i| w.* = @intCast(@as(u32, @bitCast(@as(f32, @floatFromInt(i % 7)))) >> 16);
+            var raw_buf: [81]u8 = undefined;
+            for (words, 0..) |w, i| std.mem.writeInt(u16, raw_buf[2 * i ..][0..2], w, .little);
+            const want = lanes.logprob.bf16Row(&words, 6, 5);
+            const got_aligned = try bf16BytesRow(std.testing.allocator, raw_buf[0..80], 6, 5);
+            try std.testing.expectEqual(want.token, got_aligned.token);
+            try std.testing.expectEqual(want.logprob, got_aligned.logprob);
+            try std.testing.expectEqual(@as(u8, 5), got_aligned.count);
+            try std.testing.expectEqualSlices(u32, want.ids[0..5], got_aligned.ids[0..5]);
+            try std.testing.expectEqualSlices(f32, want.logprobs[0..5], got_aligned.logprobs[0..5]);
+
+            // Unaligned odd-byte slice forces LE fallback path.
+            for (words, 0..) |w, i| std.mem.writeInt(u16, raw_buf[1 + 2 * i ..][0..2], w, .little);
+            const got_unaligned = try bf16BytesRow(std.testing.allocator, raw_buf[1..81], 6, 20);
+            try std.testing.expectEqual(@as(u8, 20), got_unaligned.count);
+            try std.testing.expectEqual(@as(u32, 6), got_unaligned.ids[0]);
+            try std.testing.expectEqual(@as(u32, 13), got_unaligned.ids[1]); // tie -> lower id
+            try std.testing.expectEqual(want.logprob, got_unaligned.logprob);
+
+            // Forced/grammar-masked token outside top_logprobs still receives exact raw logprob when passed as pick.
+            const got_low = try bf16BytesRow(std.testing.allocator, raw_buf[1..81], 0, 3);
+            try std.testing.expectEqual(@as(u32, 0), got_low.token);
+            try std.testing.expect(std.math.isFinite(got_low.logprob) and got_low.logprob < got_low.logprobs[0]);
+            try std.testing.expectError(error.UnexpectedTensor, bf16BytesRow(std.testing.allocator, raw_buf[1..81], 40, 1));
         }
 
         test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {

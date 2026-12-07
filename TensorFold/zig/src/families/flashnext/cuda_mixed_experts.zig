@@ -33,6 +33,10 @@ pub const Owned = struct {
 };
 
 pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool) !Owned {
+    return loadOpt(a, d, store, prefix, world, rank, split, false);
+}
+
+pub fn loadOpt(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool, shared_fp4: bool) !Owned {
     var e = try routed.load(a, d, store, prefix, world, rank);
     errdefer e.free();
     var shared: [3]wt.Q4 = @splat(wt.Q4.empty(d));
@@ -48,16 +52,22 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
     var shared_gu: ?wt.Q4 = null;
     errdefer if (shared_gu) |*gu| gu.free();
     if (rank == 0 or split) {
+        const use_fp4 = shared_fp4 and !split and world == 1 and (try store.tensor(gate)).dtype == .bf16;
         const sc = if (split) try routed.Cut.init(width, world, rank) else undefined;
         for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |name, i| {
             const n = if (i == 2) wt.dims else width;
             const k = if (i == 2) width else wt.dims;
             const axis: projections.Axis = if (i == 2) .cols else .rows;
             const key = try std.fmt.bufPrint(&buf, "{s}.shared_expert.{s}", .{ prefix, name });
-            shared[i] = if (split) try projections.loadCut(a, d, store, key, n, k, sc, axis) else try projections.load(a, d, store, key, n, k);
+            shared[i] = if (split)
+                try projections.loadCut(a, d, store, key, n, k, sc, axis)
+            else if (use_fp4)
+                try projections.loadNvfp4Dual(a, d, store, key, n, k)
+            else
+                try projections.load(a, d, store, key, n, k);
             if (shared[i].native == null) return error.UnsupportedQuantization;
         }
-        shared_gu = try projections.loadInterleavedGateUp(a, d, store, prefix, width, wt.dims, if (split) sc else null);
+        shared_gu = try projections.loadInterleavedGateUpOpt(a, d, store, prefix, width, wt.dims, if (split) sc else null, use_fp4);
     }
     return .{ .experts = e, .shared = shared, .shared_gu = shared_gu, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
 }

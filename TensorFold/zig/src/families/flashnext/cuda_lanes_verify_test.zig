@@ -99,3 +99,65 @@ test "shared verify dispatch: at TP=2 a group goes to the ranks, a lone window a
     try t.expectEqualSlices(usize, &.{3}, o.log.calls[0..o.log.n]);
     try t.expectEqual(@as(usize, 1), o.log.draw_groups);
 }
+
+test "logprobs gating: leaves copy_lane_logits=false and head_reduce active when off, forces head_reduce=0 when requested" {
+    const RecOwner = struct {
+        const Lane = struct { seq: prompt.Seq = undefined, draft: ?mtp.Draft = @as(mtp.Draft, undefined) };
+        const Ranks = struct {
+            last_copy: bool = true,
+            last_reduce: u8 = 0xff,
+            pub fn verifyManyReduce(r: *Ranks, comptime Tri: type, _: Tri, _: []const *prompt.Seq, _: []const *mtp.Draft, _: []const []const u32, _: u64, copy_lane: bool, head_reduce: u8) !void {
+                r.last_copy = copy_lane;
+                r.last_reduce = head_reduce;
+            }
+        };
+        const HeadStub = struct { draw_batch: struct { on: bool } = .{ .on = true } };
+        const Ops = struct {
+            h: *const HeadStub,
+            pub fn verify(_: Ops, _: *prompt.Seq, _: *mtp.Draft, _: []const u32) !void {}
+            pub fn verifyManyMode(_: Ops, _: []const *prompt.Seq, _: []const *mtp.Draft, _: []const []const u32, _: u64, _: bool) !void {}
+            pub fn drawsMany(_: Ops, _: u64, _: []const *mtp.Draft, _: []const ?mtp.Sampling, _: []const []const u32, _: []const []u32) !void {}
+            pub fn drawsManyReduced(_: Ops, _: u64, _: []const *mtp.Draft, _: []const ?mtp.Sampling, _: []const []const u32, _: []const []u32) !void {}
+            pub fn draws(_: Ops, _: *mtp.Draft, _: anytype, _: []const u32, _: []u32) !void {}
+        };
+        head_stub: HeadStub = .{},
+        engine: struct { head_q: struct { n: usize } } = .{ .head_q = .{ .n = 124160 } },
+        lanes_: [2]Lane = .{ .{}, .{} },
+        streams: [2]lanes.Stream = undefined,
+        ranks: ?*Ranks = null,
+        logits: struct { ptr: u64 = 0x1000 } = .{},
+        pub fn lane(o: *@This(), s: *lanes.Stream) !*Lane {
+            for (&o.streams, 0..) |*x, i| if (x == s) return &o.lanes_[i];
+            return error.UnknownStream;
+        }
+        pub fn tri(_: *@This()) u8 {
+            return 0;
+        }
+        pub fn ops(o: *@This()) Ops {
+            return .{ .h = &o.head_stub };
+        }
+    };
+    var rk: RecOwner.Ranks = .{};
+    var o: RecOwner = .{ .ranks = &rk };
+    var wins: [2]be.Window = undefined;
+    var out: [2]be.Verified = undefined;
+    var sampled: [2][mtp.max_rows]u32 = undefined;
+    var row_ids: [2][mtp.max_rows]u32 = .{ @splat(1), @splat(1) };
+    const drafted = [_]usize{ 0, 1 };
+    for (0..2) |i| {
+        o.streams[i].sampling = null;
+        o.streams[i].logprobs = null;
+        wins[i] = .{ .stream = &o.streams[i], .pending = 0, .held = 1, .tokens = &.{}, .parents = null, .positions = &.{} };
+        out[i] = .{ .sampled = &sampled[i], .drafts = &.{} };
+    }
+    try verify.windows(&o, &wins, &out, &drafted, &row_ids, 64);
+    try t.expectEqual(false, rk.last_copy);
+    try t.expectEqual(@as(u8, 1), rk.last_reduce);
+
+    var lp_rows: [2]lanes.logprob.Row = undefined;
+    o.streams[1].logprobs = 5;
+    out[1].rows = &lp_rows;
+    try verify.windows(&o, &wins, &out, &drafted, &row_ids, 64);
+    try t.expectEqual(false, rk.last_copy); // device_lanes / batched fast path preserved
+    try t.expectEqual(@as(u8, 0), rk.last_reduce); // full logits retained for logprobs
+}

@@ -79,6 +79,7 @@ pub const Engine = struct {
                 .plain_streams = cfg.plain_streams,
                 .batch_rows = cfg.batch_rows,
                 .batched_heads = cfg.draft_streams,
+                .row_cost = .{ .fixed_block = cfg.k.fixed_draft_block },
             },
         };
     }

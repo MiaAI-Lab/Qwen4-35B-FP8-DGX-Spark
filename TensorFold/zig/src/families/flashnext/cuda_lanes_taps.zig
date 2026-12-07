@@ -106,16 +106,121 @@ pub fn openDrafter(comptime Cuda: type) fn (std.mem.Allocator, std.Io, *anyopaqu
             const one = try windowMs(own, io, 1);
             const eight = try windowMs(own, io, 8);
             @import("cuda_dflash.zig").setCosts(opened.ctx, one, @max(0, eight - one) / 7.0);
+            if (taps.w2G1On()) {
+                probeSharedCosts(own, io, opened.ctx, one, eight);
+            }
             return opened;
         }
     }.open;
 }
 
+/// Multi-lane boot probes on scratch seqs with NO tap rings bound; clears window graph caches afterwards.
+/// Probe widths straddle kernel-switch boundaries 33, 64, and 128; unreachable/OOM widths fall back to affine continuation.
+fn probeSharedCosts(own: anytype, io: std.Io, ctx: *anyopaque, one: f64, eight: f64) void {
+    const mtp = @import("cuda_mtp.zig");
+    const prompt = @import("cuda_prompt.zig");
+    const env_rows = @import("sys").environment.read(usize, "TF_FLASHNEXT_WINDOW_ROWS", mtp.round_rows) catch mtp.round_rows;
+    const logits_rows = own.logits.len / (wt.vocab * 2);
+    const eff_cap = @min(@min(@min(env_rows, mtp.round_rows), own.engine.chunk), @min(logits_rows, 128));
+    const max_rpl = @min(mtp.window(), 8);
+
+    const saved_plan = taps.plan;
+    taps.plan = .{};
+    defer taps.plan = saved_plan;
+
+    var points: [16]lanes.config.Cost = undefined;
+    var n_pts: usize = 0;
+    points[n_pts] = .{ .width = 1, .ms = one };
+    n_pts += 1;
+    if (eff_cap >= 8) {
+        points[n_pts] = .{ .width = 8, .ms = eight };
+        n_pts += 1;
+    }
+
+    const Spec = struct { lanes: usize, rpl: usize };
+    const specs = [_]Spec{
+        .{ .lanes = 2, .rpl = 1 }, // 2
+        .{ .lanes = 2, .rpl = 4 }, // 8 (overrides lone 8 with actual shared pass)
+        .{ .lanes = 4, .rpl = 4 }, // 16
+        .{ .lanes = 8, .rpl = 3 }, // 24
+        .{ .lanes = 8, .rpl = 4 }, // 32 (< 33)
+        .{ .lanes = 12, .rpl = 3 }, // 36 (> 33)
+        .{ .lanes = 12, .rpl = 4 }, // 48
+        .{ .lanes = 16, .rpl = 4 }, // 64
+        .{ .lanes = 16, .rpl = 6 }, // 96
+        .{ .lanes = 16, .rpl = 8 }, // 128
+    };
+
+    var max_lanes: usize = 0;
+    for (specs) |sp| {
+        if (sp.lanes * sp.rpl <= eff_cap and sp.rpl <= max_rpl) max_lanes = @max(max_lanes, sp.lanes);
+    }
+
+    var seqs: [16]prompt.Seq = undefined;
+    var made: usize = 0;
+    defer {
+        own.stream.synchronize() catch {};
+        own.engine.graphs.clear(own.gpa);
+        for (seqs[0..made]) |*sq| sq.deinit(own.gpa);
+    }
+    while (made < max_lanes) {
+        seqs[made] = own.engine.newSeq(64) catch |err| {
+            std.log.warn("flashnext: shared cost probe stopped at {d}/{d} scratch seqs ({s}); using affine tail", .{ made, max_lanes, @errorName(err) });
+            break;
+        };
+        made += 1;
+    }
+
+    var ids: [8]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
+    var wins: [16]prompt.Engine.Window = undefined;
+    for (specs) |sp| {
+        const total = sp.lanes * sp.rpl;
+        if (total > eff_cap or sp.rpl > max_rpl or sp.lanes > made or n_pts >= points.len) continue;
+        var best: f64 = std.math.inf(f64);
+        var ok = true;
+        for (0..3) |_| {
+            for (0..sp.lanes) |i| {
+                seqs[i].fed = 0;
+                seqs[i].history = .{ 0, 0 };
+                wins[i] = .{ .seq = &seqs[i], .ids = ids[0..sp.rpl] };
+            }
+            own.stream.synchronize() catch {
+                ok = false;
+                break;
+            };
+            const t0 = std.Io.Clock.awake.now(io);
+            own.engine.windows(@TypeOf(own.tri()), own.tri(), wins[0..sp.lanes], own.logits.ptr) catch |err| {
+                std.log.warn("flashnext: shared cost probe {d}x{d}={d} failed ({s}); skipping", .{ sp.lanes, sp.rpl, total, @errorName(err) });
+                ok = false;
+                break;
+            };
+            own.stream.synchronize() catch {
+                ok = false;
+                break;
+            };
+            const elapsed = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
+            if (std.math.isFinite(elapsed) and elapsed > 0) best = @min(best, elapsed);
+        }
+        if (ok and std.math.isFinite(best) and best > 0) {
+            points[n_pts] = .{ .width = @intCast(total), .ms = best };
+            n_pts += 1;
+        }
+    }
+    @import("cuda_dflash.zig").setSharedCosts(ctx, points[0..n_pts], @min(mtp.round_rows, 128), true);
+}
+
 /// The quickest of three passes of `rows` rows on a scratch sequence, in ms.
 fn windowMs(own: anytype, io: std.Io, rows: usize) !f64 {
-    var seq = try own.engine.newSeq(64);
-    defer seq.deinit(own.gpa);
-    var ids: [8]u32 = undefined;
+    if (rows == 0 or rows > 16) return error.UnexpectedTensor;
+    const cap = @max(@as(usize, 64), 3 * rows + 16);
+    var seq = try own.engine.newSeq(cap);
+    defer {
+        own.stream.synchronize() catch {};
+        own.engine.graphs.clear(own.gpa);
+        seq.deinit(own.gpa);
+    }
+    var ids: [16]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
     var best: f64 = std.math.inf(f64);
     for (0..3) |_| {

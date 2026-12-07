@@ -62,3 +62,35 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
         try t.expectEqual(@as(u32, 0), Mock.shared);
     }
 }
+
+test "promptSwiglu opt-in routes only hooks.prompt SwiGLU gate-up (pt!=16) to zero-spill tf_nvfp4_prompt_swiglu" {
+    const t = std.testing;
+    var driver: cuda.Driver = undefined;
+    driver.api.cuLaunchKernel = Mock.launch;
+    var k: struct {
+        nvfp4: cuda.experts.Nvfp4Experts,
+        expert_tile: ?cuda.experts_tile.Tile,
+        forms: struct { prompt_swiglu: bool },
+    } = .{ .nvfp4 = undefined, .expert_tile = null, .forms = .{ .prompt_swiglu = false } };
+    k.nvfp4.warps = 4;
+    for (&k.nvfp4.fns, 0..) |*f, i| f.* = Mock.function(&driver, i + 1);
+    for (&k.nvfp4.prompt_fns, 0..) |*f, i| f.* = Mock.function(&driver, i + 11);
+    for (&k.nvfp4.fact_fns, 0..) |*f, i| f.* = Mock.function(&driver, i + 21);
+    k.nvfp4.resident = @splat(64);
+    const s: cuda.Stream = .{ .d = &driver, .handle = null };
+    const layer: cuda.experts.Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale = 40, .down_scale = 50, .width = 160, .dims = 256, .experts = 6, .limit = 3 };
+    const plan: cuda.grouped.Plan = .{ .items = 60, .counts = 70, .members = 80, .rank = 90, .hist = 100 };
+    // Default off: prompt still selects fact_fns[0] (21).
+    try tile.runFor(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, true);
+    try t.expectEqual(@as(usize, 21), Mock.selected);
+    // Opt-in on: prompt selects prompt_fns[1] (12 = tf_nvfp4_prompt_swiglu); decode (is_prompt=false) stays on fact_fns[0] (21) even at pt=64!
+    k.forms.prompt_swiglu = true;
+    try tile.runFor(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, true);
+    try t.expectEqual(@as(usize, 12), Mock.selected);
+    try tile.runFor(&k, 64, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 3, 5, false);
+    try t.expectEqual(@as(usize, 21), Mock.selected);
+    try tile.runFor(&k, 64, s, .down_f32, .{ .x = 10, .stride = 160 }, layer, plan, 110, 3, 5, true);
+    try t.expectEqual(@as(usize, 22), Mock.selected);
+    try tile.runFor(&k, 16, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, 60, 5, true);
+    try t.expectEqual(@as(usize, 5), Mock.selected);
+}

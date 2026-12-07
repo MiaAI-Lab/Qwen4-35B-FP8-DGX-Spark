@@ -99,6 +99,7 @@ const Rig = struct {
             }
         }.of;
         r.k = undefined;
+        r.k.forms = .{};
         r.k.copy_cols = f(&r.d, copy_id);
         r.k.lane = f(&r.d, legacy_id);
         r.k.tiles.fact = f(&r.d, legacy_id + 1);
@@ -113,6 +114,7 @@ const Rig = struct {
         r.s.cap = 256;
         r.s.slots = wt.slots;
         r.s.part = part_at;
+        r.s.branch = 0x3000_0000;
         r.s.native_part = native_part_at;
         r.s.dummy = 0x99;
         r.s.part_zero = true;
@@ -144,7 +146,7 @@ const Rig = struct {
 
     fn pass(r: *Rig, rows: usize, collective: bool) batch.Pass(void) {
         const m: parts.Model = .{ .collective = if (collective) &r.c else null, .table_w = 0, .table_s = 0, .table_b = 0, .layers = &.{}, .mixer = undefined, .head = undefined, .ngram = undefined };
-        return .{ .gpa = std.testing.allocator, .io = undefined, .stream = .{ .d = &r.d, .handle = null }, .tri = {}, .k = &r.k, .s = &r.s, .m = m, .seq = undefined, .hooks = undefined, .rows = rows };
+        return .{ .gpa = std.testing.allocator, .io = undefined, .stream = .{ .d = &r.d, .handle = null }, .tri = {}, .k = &r.k, .s = &r.s, .m = m, .seq = undefined, .hooks = .{}, .rows = rows };
     }
 
     fn tryPin(w: cuda.qmmf.Weight) cuda.qmmf.Weight {
@@ -248,6 +250,69 @@ test "split out lane: a split layer refuses a missing collective or a non-native
     var q = r.pass(4, true);
     try std.testing.expectError(error.UnexpectedTensor, split_lane.out(&q, x_at, 0x20, &legacy));
     try std.testing.expectEqual(@as(usize, 0), Rec.n);
+}
+
+test "split out lane: single-rank BF16 out_proj gates strictly on hooks.prompt, 128-row floor, and TF_FLASHNEXT_NVFP4_DIRECT" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const env = @import("sys").env;
+    const direct_var = "TF_FLASHNEXT_NVFP4_DIRECT";
+    _ = env.unsetenv(direct_var);
+    defer _ = env.unsetenv(direct_var);
+
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const lw = r.layer(out_k, true, null);
+    try std.testing.expectEqual(@as(usize, 64), r.k.forms.fact_rows);
+
+    // Verify/decode passes (hooks.prompt == false) NEVER take BF16 out_proj, even at n=64..127 or n>=128.
+    for ([_]usize{ 1, 16, 63, 64, 75, 76, 96, 127, 128, 256 }) |n| {
+        try std.testing.expect(!split_lane.useSingleRankBf16Out(false, false, n, r.k.forms.fact_rows, r.s.branch));
+        var p = r.pass(n, false);
+        p.hooks.prompt = false;
+        Rec.n = 0;
+        _ = try split_lane.out(&p, x_at, 0x20, &lw);
+        try std.testing.expect(!p.out_bf16);
+        try std.testing.expect(Rec.n > 0);
+        try std.testing.expectEqual(@as(i64, @intCast(r.s.part)), recorded()[0].a[1]);
+    }
+
+    // Short prompt passes (n=64..127) also stay exact FP32 MODE=4 at default fact_rows=64.
+    for ([_]usize{ 1, 63, 64, 75, 76, 96, 127 }) |n| {
+        try std.testing.expect(!split_lane.useSingleRankBf16Out(false, true, n, r.k.forms.fact_rows, r.s.branch));
+        var p = r.pass(n, false);
+        p.hooks.prompt = true;
+        Rec.n = 0;
+        _ = try split_lane.out(&p, x_at, 0x20, &lw);
+        try std.testing.expect(!p.out_bf16);
+        try std.testing.expectEqual(@as(i64, @intCast(r.s.part)), recorded()[0].a[1]);
+    }
+
+    // Long single-rank prompt passes (n >= max(fact_rows, 128)) route BF16 straight into s.branch (MODE=5).
+    for ([_]usize{ 128, 256 }) |n| {
+        try std.testing.expect(split_lane.useSingleRankBf16Out(false, true, n, r.k.forms.fact_rows, r.s.branch));
+        var p = r.pass(n, false);
+        p.hooks.prompt = true;
+        Rec.n = 0;
+        try std.testing.expectEqual(@as(usize, 1), try split_lane.out(&p, x_at, 0x20, &lw));
+        try std.testing.expect(p.out_bf16);
+        try std.testing.expectEqual(@as(i64, @intCast(r.s.branch)), recorded()[0].a[1]);
+    }
+
+    // Higher fact_rows, disabled fact_rows (maxInt), collective != null, branch == 0, or TF_FLASHNEXT_NVFP4_DIRECT=0 keep FP32.
+    try std.testing.expect(!split_lane.useSingleRankBf16Out(false, true, 128, 256, r.s.branch));
+    try std.testing.expect(!split_lane.useSingleRankBf16Out(false, true, 4352, std.math.maxInt(usize), r.s.branch));
+    try std.testing.expect(!split_lane.useSingleRankBf16Out(true, true, 256, 64, r.s.branch));
+    try std.testing.expect(!split_lane.useSingleRankBf16Out(false, true, 256, 64, 0));
+
+    try std.testing.expectEqual(@as(c_int, 0), env.setenv(direct_var, "0", 1));
+    try std.testing.expect(!split_lane.useSingleRankBf16Out(false, true, 256, 64, r.s.branch));
+    var p_off = r.pass(256, false);
+    p_off.hooks.prompt = true;
+    Rec.n = 0;
+    _ = try split_lane.out(&p_off, x_at, 0x20, &lw);
+    try std.testing.expect(!p_off.out_bf16);
+    try std.testing.expectEqual(@as(i64, @intCast(r.s.part)), recorded()[0].a[1]);
 }
 
 const SharedGlue = struct {

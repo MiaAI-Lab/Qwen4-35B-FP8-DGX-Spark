@@ -207,6 +207,7 @@ test "window graph keys: a length, a request or a lane moves in place; the score
         windowKey(lane0, 100, 3, hooks), // no score grid yet: other kernels
         windowKey(lane0, 9000, 4, hooks),
         windowKey(lane0, 9000, 3, .{ .logits = .all, .logits_out = 0x6000, .streams = 0x8000, .host_logits = false }),
+        windowKey(lane0, 9000, 3, .{ .logits = .all, .logits_out = 0x6000, .host_logits = false, .prompt = true }),
     };
     for (other) |k| try t.expect(!std.meta.eql(wg.slotOf(base), wg.slotOf(k)));
     var kept: parts.Keep = .{};
@@ -404,6 +405,8 @@ test "shared window keys: canonical device_lanes ignores per-lane row permutatio
     var s: parts.Scratch = undefined;
     s.h = 0x3000;
     s.cap = 64;
+    s.lanes_tab = 0x7000;
+    s.gdn_lanes_tab = 0x8000;
     var l0 = laneOf(&d, &q0, &b0);
     var l1 = laneOf(&d, &q1, &b1);
     l0.pos = 100;
@@ -417,4 +420,128 @@ test "shared window keys: canonical device_lanes ignores per-lane row permutatio
     b0[0].ptr += 0x1000;
     const k_b = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
     try t.expectEqual(k_a, k_b);
+    // Toggling any_streams must separate shape slots so fn_scatter_lane_streams is never skipped on replay.
+    l0.streams = 0x9000;
+    const k_streams = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expect(!std.meta.eql(wg.slotOf(k_a), wg.slotOf(k_streams)));
+    l0.streams = 0;
+    // With external drafter taps active (G1), device_lanes stays enabled and hashes tap plan + ring_rows.
+    const taps = @import("cuda_batch_taps.zig");
+    const saved_plan = taps.plan;
+    defer taps.plan = saved_plan;
+    taps.plan = .{ .layers = .{ 4, 12, 20, 28, 36, 0, 0, 0 }, .n = 5, .ring_rows = 4480, .mode = .mixed };
+    const k_tap_a = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expect(!std.meta.eql(wg.slotOf(k_a), wg.slotOf(k_tap_a)));
+    l0.rows = 2;
+    l1.rows = 4;
+    const k_tap_b = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expectEqual(k_tap_a, k_tap_b);
+    s.lanes_tab = 0x7100;
+    const k_tap_moved = wg.SharedKey.init(&[_]parts.Lane{ l0, l1 }, &s, 0x5000, 0x4000, 0x6000, true);
+    try t.expect(!std.meta.eql(k_tap_b, k_tap_moved));
+    try t.expectEqual(wg.slotOf(k_tap_b), wg.slotOf(k_tap_moved));
+}
+
+test "shared window graph gate: activates for normal untaught=false 2..16-lane DFlash2 verify batches and respects TF_FLASHNEXT_SHARED_GRAPH" {
+    const env = @import("sys").env;
+    const pocket = @import("cuda_pocket.zig");
+    const taps = @import("cuda_batch_taps.zig");
+    const shared_var = "TF_FLASHNEXT_SHARED_GRAPH";
+    const win_var = "TF_FLASHNEXT_WINDOW_GRAPH";
+    _ = env.unsetenv(shared_var);
+    _ = env.unsetenv(win_var);
+    defer {
+        _ = env.unsetenv(shared_var);
+        _ = env.unsetenv(win_var);
+    }
+
+    // Normal serving leaves Seq.untaught = false, so pocket.reads() returns .all even when no pocket is loaded.
+    var untaught: [128]bool = @splat(false);
+    var scales: [128]f32 = @splat(0);
+    try t.expectEqual(pocket.Reads.all, pocket.reads(untaught[0..64], scales[0..64]));
+    try t.expect(wg.sharedEnabled());
+    // Normal no-pocket batch (reads == .all, taught_rows == 0, has_pocket == false) unlocks SharedKey graphs.
+    try t.expect(wg.canUseShared(0, false, false, false, true));
+    try t.expect(wg.canUseShared(0, false, false, true, true));
+    // Active pocket, mixed taught row scales, media, TP off, or env toggles cleanly block capture.
+    try t.expect(!wg.canUseShared(0, true, false, false, true));
+    try t.expect(!wg.canUseShared(0x1000, false, false, false, true));
+    try t.expect(!wg.canUseShared(0x1000, true, false, false, true));
+    try t.expect(!wg.canUseShared(0, false, true, false, true));
+    try t.expect(!wg.canUseShared(0, false, false, true, false));
+
+    try t.expectEqual(@as(c_int, 0), env.setenv(shared_var, "0", 1));
+    try t.expect(!wg.sharedEnabled());
+    try t.expect(!wg.canUseShared(0, false, false, false, true));
+    try t.expectEqual(@as(c_int, 0), env.setenv(shared_var, "1", 1));
+    try t.expect(wg.sharedEnabled());
+    try t.expect(wg.canUseShared(0, false, false, false, true));
+    try t.expectEqual(@as(c_int, 0), env.setenv(win_var, "0", 1));
+    try t.expect(!wg.canUseShared(0, false, false, false, true));
+    _ = env.unsetenv(win_var);
+
+    // Mixed untaught=true/false with no loaded pocket still has taught_rows=0, has_pocket=false -> graphable.
+    untaught[0] = true;
+    try t.expectEqual(pocket.Reads.some, pocket.reads(untaught[0..16], scales[0..16]));
+    try t.expect(wg.canUseShared(0, false, false, false, true));
+    // With a loaded pocket, all-untaught uses e.shipped() (has_pocket=false) -> graphable; .all/.some -> eager.
+    @memset(untaught[0..16], true);
+    try t.expectEqual(pocket.Reads.none, pocket.reads(untaught[0..16], scales[0..16]));
+    try t.expect(wg.canUseShared(0, false, false, false, true));
+
+    // Verify Cache(SharedKey) captures and replays with canonical device_lanes across 2, 4, 8, and 16-lane DFlash2 batches.
+    const saved_plan = taps.plan;
+    defer taps.plan = saved_plan;
+    taps.plan = .{ .layers = .{ 4, 12, 20, 28, 36, 0, 0, 0 }, .n = 5, .ring_rows = 4480, .mode = .mixed };
+
+    Fake.reset();
+    var d: cuda.Driver = undefined;
+    Fake.install(&d);
+    const previous = cuda.copy_source.current();
+    cuda.copy_source.setCurrent(@ptrFromInt(0x3254));
+    defer cuda.copy_source.setCurrent(previous);
+    const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(1) };
+    var cache: wg.Cache(wg.SharedKey) = .{};
+    defer cache.clear(t.allocator);
+
+    var seqs: [16]Seq = undefined;
+    var bufs: [16][2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
+    var lanes_arr: [16]parts.Lane = undefined;
+    for (0..16) |i| {
+        seqs[i] = .at(i + 1, 0x1000_0000 + @as(u64, i) * 0x0100_0000);
+        lanes_arr[i] = laneOf(&d, &seqs[i], &bufs[i]);
+        lanes_arr[i].pos = 128 + i * 7;
+        lanes_arr[i].rows = 4; // normal DFlash2 non-logprob verify rows (logits=0)
+    }
+    var s: parts.Scratch = undefined;
+    s.h = 0x3000;
+    s.cap = 128;
+    s.lanes_tab = 0x7000;
+    s.gdn_lanes_tab = 0x8000;
+
+    for ([_]usize{ 2, 4, 8, 16 }) |n_lanes| {
+        const active = lanes_arr[0..n_lanes];
+        const k1 = wg.SharedKey.initReduce(active, &s, 0x5000, 0x4000, 0x6000, true, 0);
+        // 1st call warms eagerly, 2nd captures+launches, 3rd replays even after permuting rows within same widest bucket & shifting ptrs.
+        try cache.run(t.allocator, stream, k1, Pass{ .payload = .{ n_lanes, 1 } });
+        try cache.run(t.allocator, stream, k1, Pass{ .payload = .{ n_lanes, 2 } });
+        // Verify widest_b=4 bucket permutation (2,4) vs (3,3) + buffer ptr shift stays on identical canonical SharedKey.
+        active[0].rows = 2;
+        active[1].rows = 4;
+        const k_perm_a = wg.SharedKey.initReduce(active, &s, 0x5000, 0x4000, 0x6000, true, 0);
+        active[0].rows = 3;
+        active[1].rows = 3;
+        bufs[0][0].ptr += 0x1000;
+        const k_perm_b = wg.SharedKey.initReduce(active, &s, 0x5000, 0x4000, 0x6000, true, 0);
+        try t.expectEqual(k_perm_a, k_perm_b);
+        bufs[0][0].ptr -= 0x1000;
+        active[0].rows = 4;
+        active[1].rows = 4;
+        bufs[0][0].ptr += 0x2000;
+        const k3 = wg.SharedKey.initReduce(active, &s, 0x5000, 0x4000, 0x6000, true, 0);
+        bufs[0][0].ptr -= 0x2000;
+        try t.expectEqual(k1, k3);
+        try cache.run(t.allocator, stream, k3, Pass{ .payload = .{ n_lanes, 3 } });
+    }
+    try t.expectEqual([4]u64{ 12, 4, 4, 0 }, [4]u64{ cache.calls, cache.captures, cache.replays, cache.updates });
 }

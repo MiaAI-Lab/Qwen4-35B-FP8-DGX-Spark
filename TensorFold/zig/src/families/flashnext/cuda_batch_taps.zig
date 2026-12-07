@@ -29,9 +29,15 @@ pub fn on() bool {
     return plan.n > 0;
 }
 
+/// TF_FLASHNEXT_W2_G1=0 disables Wave 2 G1 device-lane taps, shared pricing, row snapping, and block=8 head pruning.
+pub fn w2G1On() bool {
+    return @import("sys").environment.read(bool, "TF_FLASHNEXT_W2_G1", true) catch true;
+}
+
 /// The ring of the sequence numbered `gen` (never 0: the draft head's own views carry it).
 pub fn bind(gen: u64, ptr: u64) !void {
     if (gen == 0 or held == rings.len) return error.TooManyTapRings;
+    for (rings[0..held]) |r| if (r.gen == gen) return error.DuplicateTapRing;
     rings[held] = .{ .gen = gen, .ptr = ptr };
     held += 1;
 }
@@ -44,7 +50,7 @@ pub fn unbind(gen: u64) void {
     };
 }
 
-fn ringOf(gen: u64) ?u64 {
+pub fn ringOf(gen: u64) ?u64 {
     for (rings[0..held]) |r| if (r.gen == gen) return r.ptr;
     return null;
 }
@@ -62,6 +68,25 @@ pub fn capture(pass: anytype, layer: usize, n: usize) !void {
     const row = ss * wt.dims * 2;
     const width = plan.n * wt.dims;
     if (pass.lanes.len > 0) {
+        // Always launch device-table tap when lanes_attn is active (even if some lanes have ring == 0) so
+        // SharedKey graph topology stays uniform across mixed tapped/untapped batches.
+        if (comptime @hasDecl(@TypeOf(pass.tri), "tapRowsLanes")) {
+            if (w2G1On() and pass.lanes_attn) {
+                try pass.tri.tapRowsLanes(
+                    src,
+                    s.lanes_tab + parts.lanes_extra_off,
+                    s.lanes_tab + parts.lanes_ints_off,
+                    plan.ring_rows,
+                    width,
+                    slot * wt.dims,
+                    n,
+                    wt.dims,
+                    ss,
+                    mode,
+                );
+                return;
+            }
+        }
         var row0: usize = 0;
         for (pass.lanes, 0..) |l, i| {
             if (ringOf(l.seq.gen)) |ring| try pass.tri.tapRows(src + row0 * row, s.pos + i * 16, ring, plan.ring_rows, width, slot * wt.dims, l.rows, wt.dims, ss, mode);
@@ -85,5 +110,6 @@ test "a ring is found by its sequence's number until it is unbound, and number 0
     try std.testing.expectEqual(@as(?u64, null), ringOf(7));
     try std.testing.expectEqual(@as(?u64, 0x2000), ringOf(9));
     try std.testing.expectError(error.TooManyTapRings, bind(0, 0x3000));
+    try std.testing.expectError(error.DuplicateTapRing, bind(9, 0x4000));
     unbind(9);
 }

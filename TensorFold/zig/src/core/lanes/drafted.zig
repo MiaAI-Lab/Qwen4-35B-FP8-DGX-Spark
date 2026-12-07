@@ -128,6 +128,11 @@ pub const Drafted = struct {
             !m.draft_probabilities and m.draft_confidence == null;
         if (d.copy_match > 0) m.copy_match = d.copy_match;
         if (d.window_costs.len > 0) m.window_costs = d.window_costs;
+        if (d.shared_costs.len > 0) {
+            m.shared_costs = d.shared_costs;
+            m.window_costs_lone = d.window_costs_lone;
+        }
+        if (d.snap_shared_rows) m.snap_shared_rows = true;
         if (d.lane_costs.len > 0) m.lane_costs = d.lane_costs;
         return m;
     }

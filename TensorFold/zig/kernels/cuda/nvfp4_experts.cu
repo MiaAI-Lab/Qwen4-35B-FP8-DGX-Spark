@@ -203,10 +203,12 @@ __global__ void __launch_bounds__(WARPS * 32)
                         const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                         float limit, int skip) {
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  qmm_frag::grid_wait();
   const int units = __ldg(counts) * NB;
   for (int unit = blockIdx.x * WARPS + (threadIdx.x >> 5); unit < units; unit += gridDim.x * WARPS)
     unit_full<M, EPI, WARPS>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB, items,
                              members, out, N, limit, skip);
+  qmm_frag::grid_launch();
 }
 
 // The decode form's units dealt in equal waves: ceil(units / waves) warps run, the others leave at once.
@@ -217,14 +219,22 @@ __global__ void __launch_bounds__(WARPS * 32)
                        const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
                        float limit, int skip) {
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3;
+  qmm_frag::grid_wait();
   const int units = __ldg(counts) * NB;
-  if (units == 0) return;  // no items: no wave to divide by
+  if (units == 0) {
+    qmm_frag::grid_launch();
+    return;  // no items: no wave to divide by
+  }
   const int warps = gridDim.x * WARPS, waves = (units + warps - 1) / warps;
   const int run = (units + waves - 1) / waves, w = blockIdx.x * WARPS + (threadIdx.x >> 5);
-  if (w >= run) return;
+  if (w >= run) {
+    qmm_frag::grid_launch();
+    return;
+  }
   for (int unit = w; unit < units; unit += run)
     unit_full<M, EPI, WARPS>(unit, lane, gq, t, threadIdx.x >> 5, X, x_stride, slots, W, scale, KG, NB, items,
                              members, out, N, limit, skip);
+  qmm_frag::grid_launch();
 }
 
 // Half a unit's stage: the lane's words of n8 tiles 2jh and 2jh + 1, all its scales, its inputs.
@@ -300,6 +310,7 @@ __global__ void __launch_bounds__(WARPS * 32)
                       float limit, int skip) {
   TF_RING_STORAGE Ring<M, WARPS, uint2> ring;
   const int lane = threadIdx.x & 31, gq = lane >> 2, t = lane & 3, wi = threadIdx.x >> 5;
+  qmm_frag::grid_wait();
   const int units = __ldg(counts) * NB * 2;
   for (int unit = blockIdx.x * WARPS + wi; unit < units; unit += gridDim.x * WARPS) {
     const int it = unit / (NB * 2), rest = unit - it * NB * 2, cb = rest >> 1, jh = rest & 1;
@@ -330,6 +341,7 @@ __global__ void __launch_bounds__(WARPS * 32)
       epilogue_half<EPI, M>(acc, out, N, cb * COLS + 16 * jh + 2 * t, pr0, pr1, v0, v1, limit);
     }
   }
+  qmm_frag::grid_launch();
 }
 
 // The prompt form's tile: 16 RT rows a warp, WM x WN warps (BM pairs of one item by WN 32-column blocks a CTA).
@@ -358,12 +370,13 @@ using tf_common::mul2;
 __device__ __forceinline__ void mma_z(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) { qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1); }
 
 // Prompt rows, 64 inputs a stage, NT row tiles a warp. FACT: the decode form's sums (per-16 mma from zero, then fma).
-template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false>
+template <int M, int EPI, int RT, int WM, int WN, int NT, bool FACT = false, bool PAIR = false, bool WEIGHTED = false>
 __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                              const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                              int NB, const int* __restrict__ members, void* __restrict__ out, int N,
                                              float limit, int cbt, int e, int first, int cnt,
-                                             const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split) {
+                                             const __nv_bfloat16* __restrict__ X_b, void* __restrict__ out_b, int split,
+                                             const float* __restrict__ wts = nullptr, int out_slots = 0) {
   using P = Prompt4<M, RT, WM, WN>;
   constexpr int STAGES = P::STAGES;
   extern __shared__ uint4 sm[];
@@ -506,6 +519,34 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
         if (v1 && q1 >= split) { q1 -= split; o1 = out_b; }
         epilogue<EPI, M, TA>(acc, r, o0, N, cb * COLS + 2 * t, q0, q1, v0, false, limit);
         epilogue<EPI, M, TA>(acc, r, o1, N, cb * COLS + 2 * t, q0, q1, false, v1, limit);
+      } else if constexpr (WEIGHTED) {
+        float* __restrict__ fout = reinterpret_cast<float*>(out);
+        const int col0 = cb * COLS + 2 * t;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          if (!(h ? v1 : v0)) continue;
+          const int pr = h ? p1 : p0;
+          const float w = __ldg(wts + pr);
+          const size_t row = (size_t)(pr / out_slots) * (size_t)N;
+#pragma unroll
+          for (int j = 0; j < NTW; ++j) {
+            const int col = col0 + 8 * j;
+            const float a0 = acc[0][r][j][2 * h] * w;
+            const float a1 = acc[0][r][j][2 * h + 1] * w;
+            if (col + 1 < N) {
+#if __CUDA_ARCH__ >= 900
+              asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};"
+                           :: "l"(fout + row + col), "f"(a0), "f"(a1)
+                           : "memory");
+#else
+              atomicAdd(fout + row + col, a0);
+              atomicAdd(fout + row + col + 1, a1);
+#endif
+            } else if (col < N) {
+              atomicAdd(fout + row + col, a0);
+            }
+          }
+        }
       } else {
         epilogue<EPI, M, TA>(acc, r, out, N, cb * COLS + 2 * t, p0, p1, v0, v1, limit);
       }
@@ -513,21 +554,36 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
   }
 }
 
-template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false>
+template <int M, int EPI, int RT, int WM, int WN, bool FACT = false, bool PAIR = false, bool COL_MAJOR = false, bool WEIGHTED = false>
 __device__ __forceinline__ void prompt_body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
                                             const uint4* __restrict__ W, const float* __restrict__ scale, int KG,
                                             int NB, const int* __restrict__ items, const int* __restrict__ counts,
                                             const int* __restrict__ members, void* __restrict__ out, int N,
                                             float limit, int skip, const __nv_bfloat16* __restrict__ X_b,
-                                            void* __restrict__ out_b, int split) {
+                                            void* __restrict__ out_b, int split,
+                                            const float* __restrict__ wts = nullptr, int out_slots = 0) {
   static_assert(RT == 4, "the dispatch below spells out 0 .. 4 row tiles");
-  const int nbt = (NB + WN - 1) / WN, it = blockIdx.x / nbt, cbt = blockIdx.x - it * nbt;
-  if (it >= __ldg(counts)) return;
+  if constexpr (WEIGHTED) {
+    if (out_slots <= 0) return;
+  }
+  const int nbt = (NB + WN - 1) / WN;
+  int it, cbt;
+  if constexpr (COL_MAJOR) {
+    const int count = __ldg(counts);
+    if (count <= 0) return;
+    cbt = blockIdx.x / count;
+    it = blockIdx.x - cbt * count;
+    if (cbt >= nbt) return;
+  } else {
+    it = blockIdx.x / nbt;
+    cbt = blockIdx.x - it * nbt;
+    if (it >= __ldg(counts)) return;
+  }
   const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
   if (e == skip) return;  // an expert the family computes itself, left alone as the decode form does
   const int nt = max(0, min(RT, (cnt - 16 * RT * ((threadIdx.x >> 5) / WN) + 15) >> 4));
 #define TF_TILES(NT) \
-  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split)
+  prompt_tiles<M, EPI, RT, WM, WN, NT, FACT, PAIR, WEIGHTED>(X, x_stride, slots, W, scale, KG, NB, members, out, N, limit, cbt, e, first, cnt, X_b, out_b, split, wts, out_slots)
   switch (nt) {
     case 4: TF_TILES(4); break;
     case 3: TF_TILES(3); break;
@@ -596,3 +652,15 @@ TF_NVFP4_PAIR_PROMPT(tf_nvfp4_pair_prompt_down, 1, 3, 8)
   }
 TF_NVFP4_FACT(tf_nvfp4_fact_swiglu, 2, 2, 4)
 TF_NVFP4_FACT(tf_nvfp4_fact_down_f32, 1, 0, 8)
+
+// Column-major L2-resident weighted FP32 reduction directly into row-major s.moe_f32 [rows, N].
+// Keeps in_slots = 0 for pair-indexed X (s.moe_act) while passing out_slots separately for (pair / out_slots) * N.
+extern "C" __global__ void __launch_bounds__(8 * 32) tf_nvfp4_fact_down_f32_weighted(
+    const __nv_bfloat16* __restrict__ X, int x_stride, int in_slots, const uint4* __restrict__ W,
+    const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, const int* __restrict__ counts,
+    const int* __restrict__ members, const float* __restrict__ wts, void* __restrict__ out, int out_slots,
+    int N, int skip) {
+  tf_nvfp4_experts::prompt_body<1, 0, 4, 1, 8, true, false, true, true>(
+      X, x_stride, in_slots, W, scale, KG, NB, items, counts, members, out, N, 0.0f, skip,
+      nullptr, nullptr, 0, wts, out_slots);
+}

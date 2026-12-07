@@ -90,6 +90,20 @@ test "DFlash head pruning: selectionRows boundaries and exact-only guards" {
     };
 
     try t.expectEqual(@as(usize, 7), selectionRows(8, 4, &plain));
+    const zero_depth = [_]dr.Hold{
+        .{ .stream = @ptrFromInt(0x1000), .pending = 1, .position = 10, .depth = 0 },
+    };
+    const shallow = [_]dr.Hold{
+        .{ .stream = @ptrFromInt(0x1000), .pending = 1, .position = 10, .depth = 2 },
+        .{ .stream = @ptrFromInt(0x2000), .pending = 2, .position = 11, .depth = 4 },
+    };
+    const shallow_lanes = [_]dr.Hold{
+        shallow[0],
+        .{ .stream = @ptrFromInt(0x2000), .pending = 2, .position = 11, .depth = 2, .lanes = &shape },
+    };
+    try t.expectEqual(@as(usize, 1), selectionRows(8, 0, &zero_depth));
+    try t.expectEqual(@as(usize, 4), selectionRows(8, 0, &shallow));
+    try t.expectEqual(@as(usize, 7), selectionRows(8, 0, &shallow_lanes));
     try t.expectEqual(@as(usize, 15), selectionRows(16, 0, &plain));
     for (1..15) |nodes| try t.expectEqual(nodes, selectionRows(16, nodes, &plain));
     try t.expectEqual(@as(usize, 15), selectionRows(16, 15, &plain));

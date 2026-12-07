@@ -26,26 +26,34 @@ pub const Side = struct {
     }
 
     pub fn deinit(x: *Side) void {
+        x.stream.synchronize() catch {};
         x.join.deinit();
         x.fork.deinit();
         x.stream.deinit();
     }
 };
 
+fn activeOf(p: anytype, m: usize, is_prompt: bool) ?cuda.qmmf.Weight {
+    return if (comptime @hasDecl(@TypeOf(p), "activeWeight")) p.activeWeight(m, is_prompt) else p.native;
+}
+
 /// The shared expert over the pass's `n` rows on `st`: fused gate+up+SwiGLU (or 3 launches), then down into y's slot.
 pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
     const s = pass.s;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+    const prompt = if (comptime @hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
     const fused_gu = if (comptime @hasField(@TypeOf(native.*), "shared_gu"))
-        (if (native.shared_gu) |gu| (if (gu.native) |gw|
+        (if (native.shared_gu) |gu| (if (activeOf(gu, n, prompt)) |gw|
             try pass.k.native_lane.tryMatmulSwiGLU(st, s.mixed, dims, n, gw, s.shared_act)
         else
             false) else false)
     else
         false;
     if (!fused_gu) {
-        try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
-        try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+        const w0 = activeOf(native.shared[0], n, prompt).?;
+        const w1 = activeOf(native.shared[1], n, prompt).?;
+        try pass.k.nativeMatmul(st, s.mixed, dims, n, w0, s.shared_gate, s.native_part, .bf16);
+        try pass.k.nativeMatmul(st, s.mixed, dims, n, w1, s.shared_up, s.native_part, .bf16);
         try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
     }
     try down(pass, st, s.shared_act, native, n);
@@ -54,7 +62,8 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
 /// The whole shared down into y's slot at any eligible rows (faster than the prompt tile and scatter); else scatter.
 pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
     const s = pass.s;
-    const w = native.shared[2].native.?;
+    const prompt = if (comptime @hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
+    const w = activeOf(native.shared[2], n, prompt).?;
     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
@@ -63,9 +72,15 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
 }
 
 /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
+/// Also declines when `n >= 128` and any active shared weight is `.fp8g` (avoids `l.fp8_q` cross-stream collision at 16x8 decode verify).
 pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
     const x = pass.s.side orelse return null;
     if (native.rank != 0 or native.world != 1 or pass.hooks.prompt) return null;
+    if (n >= cuda.qmmf.prompt_fp8g_rows) {
+        if (activeOf(native.shared[0], n, false)) |w0| if (w0.mode == .fp8g) return null;
+        if (activeOf(native.shared[1], n, false)) |w1| if (w1.mode == .fp8g) return null;
+        if (activeOf(native.shared[2], n, false)) |w2| if (w2.mode == .fp8g) return null;
+    }
     try x.fork.record(pass.stream);
     try x.stream.wait(x.fork);
     try run(pass, x.stream, native, n);

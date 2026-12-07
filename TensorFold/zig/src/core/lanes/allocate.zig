@@ -9,6 +9,29 @@ pub fn pricedBatched() bool {
     return v[0] != '0';
 }
 
+/// TF_FLASHNEXT_W2_G1=0 disables Wave 2 G1 affine extrapolation and canonical real-row bucket snapping.
+pub fn w2G1On() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_W2_G1") orelse return true;
+    return v[0] != '0';
+}
+
+/// Regime index separated strictly at kernel-switch thresholds 33, 64, and 128 (never straddled when snapping).
+pub fn snapRegime(rows: u64) usize {
+    if (rows < 33) return 0;
+    if (rows < 64) return 1;
+    if (rows < 128) return 2;
+    return 3;
+}
+
+/// Canonical real-row bucket totals within each regime (zero dummy pad rows).
+pub fn isCanonicalBucket(rows: u64, base_rows: u64, live: u64) bool {
+    if (rows == base_rows) return true;
+    if (rows < 33) return (rows % 8 == 0) or (live <= 4 and rows <= 16 and rows % 4 == 0);
+    if (rows < 64) return rows == 36 or rows == 40 or rows == 48 or rows == 56 or rows == 63;
+    if (rows < 128) return rows == 64 or rows == 72 or rows == 80 or rows == 96 or rows == 112 or rows == 120 or rows == 127;
+    return rows == 128;
+}
+
 pub const Cost = struct { width: u32, ms: f64 };
 
 /// Draft prefixes per stream with the most expected tokens a ms; fixed rows always run. Caller frees.
@@ -27,6 +50,7 @@ pub const HeadCost = struct {
     free_first: bool = false,
     row_ms: f64 = 0.0, // what each row past a stream's first costs past the table on this machine (below it: less)
     least_rows: u64 = 0, // a measuring round reaches this many rows, the likeliest nodes first, whatever they cost
+    snap_buckets: bool = false, // snap shared total rows to canonical real-row buckets inside the same threshold regime
 };
 
 /// allocate, each stream's drafts past its first costing one more head step.
@@ -43,6 +67,7 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
     @memset(best_counts, 0);
     var rows: u64 = 0;
     for (fixed) |f| rows += f;
+    const base_rows = rows;
     var expected: f64 = @floatFromInt(rows);
     var drafts: u64 = 0;
     var deepest: u32 = 0;
@@ -51,7 +76,17 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
     var live: u64 = 0;
     for (fixed) |f| live += @intFromBool(f > 0);
     const least = @min(head.least_rows, max_rows);
+    const do_snap = head.snap_buckets and least == 0 and live >= 2 and probs.len > 0 and w2G1On();
+    const snap_store: []u32 = if (do_snap) try gpa.alloc(u32, 4 * probs.len) else &.{};
+    defer if (do_snap) gpa.free(snap_store);
+    var snap_best: [4]f64 = @splat(-std.math.inf(f64));
+    var best_rows: u64 = rows;
     var best = if (rows >= least) rate(costs, timed, rows, expected, (head.plain_ms orelse overhead_ms) + rowTerm(costs, timed, head, rows, live)) else -std.math.inf(f64);
+    if (do_snap) {
+        const reg0 = snapRegime(rows);
+        snap_best[reg0] = best;
+        @memset(snap_store[reg0 * probs.len ..][0..probs.len], 0);
+    }
     while (rows < max_rows) {
         // the likeliest next node, ties to the lowest stream (Python's heapq of (-p, stream))
         var pick: ?usize = null;
@@ -79,11 +114,26 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
         const now = rate(costs, timed, rows, expected, overhead_ms + block_ms + head.step_ms * steps + head.extra_step_ms * extra_steps + rowTerm(costs, timed, head, rows, live));
         if (now > best or (!timed and head.step_ms == 0)) {
             best = now;
+            best_rows = rows;
             @memcpy(best_counts, counts);
+        }
+        if (do_snap and isCanonicalBucket(rows, base_rows, live)) {
+            const reg = snapRegime(rows);
+            if (now > snap_best[reg] or (!timed and head.step_ms == 0)) {
+                snap_best[reg] = now;
+                @memcpy(snap_store[reg * probs.len ..][0..probs.len], counts);
+            }
         }
     }
     // a measuring round whose width is out of reach takes every node on offer
-    if (best == -std.math.inf(f64)) @memcpy(best_counts, counts);
+    if (best == -std.math.inf(f64)) {
+        @memcpy(best_counts, counts);
+    } else if (do_snap and best_rows != base_rows and best > 0) {
+        const reg = snapRegime(best_rows);
+        if (snap_best[reg] > -std.math.inf(f64) and snap_best[reg] >= best * 0.90) {
+            @memcpy(best_counts, snap_store[reg * probs.len ..][0..probs.len]);
+        }
+    }
     return best_counts;
 }
 
@@ -116,6 +166,16 @@ pub fn chainProbabilities(gpa: Allocator, rates: []const f64, count: usize) ![]f
 
 /// Costs for 1..rows: timed widths as measured, interpolated between them, the widest's ms a row past it.
 pub fn extendCosts(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
+    return extendCostsMode(gpa, costs, rows, false);
+}
+
+/// Like `extendCosts`, but extends past the widest measured width using monotone non-decreasing affine
+/// continuation from the last marginal slope (never through the origin).
+pub fn extendCostsAffine(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
+    return extendCostsMode(gpa, costs, rows, w2G1On());
+}
+
+fn extendCostsMode(gpa: Allocator, costs: []const Cost, rows: u32, affine: bool) !Table {
     var out: Table = .{};
     if (costs.len == 0) return out;
     const measured = try gpa.dupe(Cost, costs);
@@ -132,7 +192,23 @@ pub fn extendCosts(gpa: Allocator, costs: []const Cost, rows: u32) !Table {
         if (find(measured, total)) |ms| {
             value = ms;
         } else if (total > widest.width) {
-            value = widest.ms * @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(widest.width));
+            var prev: ?Cost = null;
+            var idx: usize = measured.len;
+            while (idx > 0) {
+                idx -= 1;
+                if (measured[idx].width < widest.width) {
+                    prev = measured[idx];
+                    break;
+                }
+            }
+            if (affine and prev != null) {
+                const p = prev.?;
+                const span: f64 = @floatFromInt(widest.width - p.width);
+                const slope = @max(0.0, (widest.ms - p.ms) / span);
+                value = widest.ms + slope * @as(f64, @floatFromInt(total - widest.width));
+            } else {
+                value = widest.ms * @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(widest.width));
+            }
         } else {
             var above: Cost = undefined;
             for (measured) |c| {
@@ -259,4 +335,39 @@ test "extendCosts interpolates and extrapolates" {
     try std.testing.expectEqual(@as(?f64, 4.0), t.get(1));
     try std.testing.expectEqual(@as(?f64, 6.0), t.get(3));
     try std.testing.expectEqual(@as(?f64, 12.0), t.get(6));
+}
+
+test "extendCostsAffine uses monotone affine continuation past widest width (never through origin)" {
+    const gpa = std.testing.allocator;
+    var t = try extendCostsAffine(gpa, &.{ .{ .width = 1, .ms = 16.0 }, .{ .width = 16, .ms = 31.0 } }, 128);
+    defer t.deinit(gpa);
+    // Marginal slope is (31 - 16) / 15 = 1.0 ms/row (not 31/16 = 1.9375 through origin).
+    try std.testing.expectApproxEqAbs(@as(f64, 47.0), t.get(32).?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 143.0), t.get(128).?, 1e-9);
+    var dec = try extendCostsAffine(gpa, &.{ .{ .width = 8, .ms = 25.0 }, .{ .width = 16, .ms = 20.0 } }, 24);
+    defer dec.deinit(gpa);
+    // Negative marginal slope clamps to 0 (non-decreasing).
+    try std.testing.expectApproxEqAbs(@as(f64, 20.0), dec.get(24).?, 1e-9);
+}
+
+test "allocateDrafts snap_buckets snaps to real-row buckets without straddling 33, 64, or 128" {
+    const gpa = std.testing.allocator;
+    var costs = try extendCosts(gpa, &.{ .{ .width = 1, .ms = 20.0 }, .{ .width = 64, .ms = 60.0 }, .{ .width = 128, .ms = 100.0 } }, 128);
+    defer costs.deinit(gpa);
+    const chain = [_]f64{ 0.9, 0.85, 0.8, 0.6, 0.2, 0.05, 0.01 };
+    const fixed: [16]u32 = @splat(1);
+    const probs: [16][]const f64 = @splat(&chain);
+    const raw = try allocateDrafts(gpa, &fixed, &probs, &costs, 2.0, 128, .{});
+    defer gpa.free(raw);
+    const snapped = try allocateDrafts(gpa, &fixed, &probs, &costs, 2.0, 128, .{ .snap_buckets = true });
+    defer gpa.free(snapped);
+    var raw_total: u64 = 16;
+    var snap_total: u64 = 16;
+    for (raw) |c| raw_total += c;
+    for (snapped, probs) |c, p| {
+        try std.testing.expect(c <= p.len); // strictly real offered rows, zero dummy padding
+        snap_total += c;
+    }
+    try std.testing.expectEqual(snapRegime(raw_total), snapRegime(snap_total));
+    try std.testing.expect(isCanonicalBucket(snap_total, 16, 16));
 }

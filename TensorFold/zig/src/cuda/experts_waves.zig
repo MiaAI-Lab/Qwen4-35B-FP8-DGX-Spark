@@ -54,7 +54,7 @@ pub fn entry(e: *const Nvfp4Experts, fi: usize, s: Stream, in: Rows, l: Layer, p
     a.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
     a.add(if (gate) l.limit else @as(f32, 0.0));
     a.add(skip);
-    try launch_.launch(e.fns[fi], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(e.warps * 32), .y = 1, .z = 1 } }, s, &a);
+    try launch_.launch(e.fns[fi], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = @intCast(e.warps * 32), .y = 1, .z = 1 }, .pdl = e.pdl }, s, &a);
 }
 
 test "two warps a unit only while every half unit fits the resident warps" {

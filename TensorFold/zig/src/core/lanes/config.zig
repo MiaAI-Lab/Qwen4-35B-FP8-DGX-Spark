@@ -53,6 +53,7 @@ pub const Model = struct {
     batch_rows: u32 = 0, // a shared forward's rows at most (0: 32)
     max_streams: u32 = 0, // a shared forward's streams at most (0: 32)
     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
+    snap_shared_rows: bool = false, // snap shared verify totals to canonical real-row buckets (never dummy padded)
     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
@@ -91,6 +92,7 @@ pub const Config = struct {
     draft_confidence: ?f64 = null,
     family_streams: bool,
     batch_rows: u32,
+    snap_shared_rows: bool = false,
     batch_streams: u32,
     node_probabilities: bool,
     granted_depth: bool = false, // Model.granted_depth
@@ -182,6 +184,7 @@ pub const Config = struct {
             .draft_confidence = m.draft_confidence,
             .family_streams = streams,
             .batch_rows = batch_rows,
+            .snap_shared_rows = m.snap_shared_rows,
             .batch_streams = if (streams) (if (m.max_streams != 0) m.max_streams else 32) else 1,
             .node_probabilities = m.draft_probabilities or m.draft_confidence != null,
             .granted_depth = m.granted_depth and m.draft_probabilities,
@@ -194,11 +197,15 @@ pub const Config = struct {
             .replay_runs = m.replay_runs,
             .depth_prior = depth_prior,
             .family_costs = family_costs,
-            .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
+            .shared_costs = if (m.shared_costs.len > 0 or m.snap_shared_rows)
+                try alloc.extendCostsAffine(gpa, timed.items, batch_rows)
+            else
+                try alloc.extendCosts(gpa, timed.items, batch_rows),
             .lane_costs = try alloc.extendCosts(gpa, m.lane_costs, 64),
             .mtp_step_ms = m.mtp_step_ms,
             .k = .{
                 .fixed_draft_block = m.fixed_draft_block,
+                .snap_shared_rows = m.snap_shared_rows,
                 .shared_step_ms = m.shared_step_ms,
                 .depth_rate = if (m.depth_rate > 0) m.depth_rate else (Constants{}).depth_rate,
                 .learn_rows = m.learn_row_costs,

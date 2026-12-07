@@ -136,8 +136,8 @@ pub fn policyOf(c: anytype) [13]u64 {
         @intFromBool(f.in_pass),
         f.readout_rows,
         f.fact_rows,
-        // TF_FLASHNEXT_PROMPT_EXPERT_TILE, _PROMPT_BF16 and TF_NVFP4_DECODE_WARPS as the kernels loaded
-        if (k.expert_tile) |x| 1 + @as(u64, @backingInt(x.selection)) else 0,
+        // TF_FLASHNEXT_PROMPT_EXPERT_TILE (bits 0..7) and TF_FLASHNEXT_PROMPT_SWIGLU (bit 8, 0 leaves key unchanged)
+        @as(u64, if (k.expert_tile) |x| 1 + @as(u64, @backingInt(x.selection)) else 0) | (@as(u64, @intFromBool(f.prompt_swiglu)) << 8),
         @intFromBool(k.native_lane.prompt != null),
         // TF_QMMF_HALF_BELOW: a pass of 16 rows or fewer takes the lane's 32-column BF16 and MXFP8 tile below it
         k.native_lane.half_below,
