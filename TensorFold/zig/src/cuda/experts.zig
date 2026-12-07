@@ -869,19 +869,25 @@ pub const Fp8Experts = struct {
 
     /// Gate and up interleaved per (column block, k32 group) as make() stacks them: [n/32][k/32][2][32][2][4].
     pub fn packGateUp(gpa: std.mem.Allocator, out: []u32, gate: []const u8, up: []const u8, n: usize, k: usize) !void {
+        _ = gpa;
         const half = n * k / 4;
-        std.debug.assert(out.len == 2 * half);
-        const g = try gpa.alloc(u32, half);
-        defer gpa.free(g);
-        const u = try gpa.alloc(u32, half);
-        defer gpa.free(u);
-        packOne(g, gate, n, k);
-        packOne(u, up, n, k);
-        const unit = 32 * 2 * 4; // a lane block of one k32 group
-        for (0..half / unit) |b| {
-            @memcpy(out[(2 * b) * unit ..][0..unit], g[b * unit ..][0..unit]);
-            @memcpy(out[(2 * b + 1) * unit ..][0..unit], u[b * unit ..][0..unit]);
-        }
+        std.debug.assert(n % block == 0 and k % block == 0 and out.len == 2 * half and gate.len == n * k and up.len == n * k);
+        const gw = std.mem.bytesAsSlice(u32, @as([]align(1) const u8, gate));
+        const uw = std.mem.bytesAsSlice(u32, @as([]align(1) const u8, up));
+        const k4 = k / 4;
+        var i: usize = 0;
+        for (0..n / cols) |cb| for (0..k / 32) |g| {
+            const base_row = cb * cols;
+            const base_col = g * 8;
+            for (0..8) |gq| for (0..4) |t| for (0..2) |h| for (0..4) |j| {
+                out[i] = gw[(base_row + j * 8 + gq) * k4 + base_col + h * 4 + t];
+                i += 1;
+            };
+            for (0..8) |gq| for (0..4) |t| for (0..2) |h| for (0..4) |j| {
+                out[i] = uw[(base_row + j * 8 + gq) * k4 + base_col + h * 4 + t];
+                i += 1;
+            };
+        };
     }
 };
 
