@@ -441,9 +441,10 @@ pub fn logitsOf(d: anytype, contexts: []const *draft.Ctx, x: u64, logits: u64, r
     return if (narrow(contexts)) try head(d, x, logits, rows) else try full(d, x, logits, rows);
 }
 
-/// A top-k column's token id: past the first span, the tail's.
+/// A top-k column's token id: past the first span, the tail's. A column past both (the top-k's sentinel 0xFFFFFFFF
+/// for a row with no finite logit) stays as it is, outside the vocabulary, for the hold to refuse.
 pub fn columnId(column: u32) u32 {
-    return if (column >= spans[0][1]) column + @as(u32, @intCast(spans[1][0] - spans[0][1])) else column;
+    return if (column >= spans[0][1] and column < span_width) column + @as(u32, @intCast(spans[1][0] - spans[0][1])) else column;
 }
 
 /// The column split and id shift a kernel maps spanned columns with (0: the whole head, ids are columns).

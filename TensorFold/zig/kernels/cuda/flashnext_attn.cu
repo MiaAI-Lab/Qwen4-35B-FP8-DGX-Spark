@@ -1055,8 +1055,13 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
                 l[h] = __fmaf_rn(l[h], alpha[h], sum);
                 m[h] = next_m[h];
                 const float pm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
-                p_sc[h] = __fmul_rn(pm, 1.0f / 448.0f);
-                const float pinv = pm > 0.0f ? __fdividef(448.0f, pm) : 0.0f;
+                // A tile whose largest weight is below 2^-118 (far below the row's maximum, or a tiny V scale): 448 / pm
+                // overflows to +inf and every zero weight (a masked key, an underflowed exp) becomes 0 * inf = NaN,
+                // which the saturating cvt keeps. Quantize such a tile against 2^-118 instead: finite, and the same
+                // codes and scale as before for every tile at or above it.
+                const float pq = fmaxf(pm, 0x1p-118f);
+                p_sc[h] = pm > 0.0f ? __fmul_rn(pq, 1.0f / 448.0f) : 0.0f;
+                const float pinv = pm > 0.0f ? __fdividef(448.0f, pq) : 0.0f;
                 uint16_t ep;
                 asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n"
                     : "=h"(ep)

@@ -109,6 +109,8 @@ pub fn DraftOf(comptime E: type) type {
     graphs: graphs.Graphs = .{},
     /// The target verifies chains alone (a host that takes no tree windows sets it).
     chains: bool = false,
+    /// Holds whose rows came back unusable (non-finite), drafted as fillers instead (`fillers`).
+    unusable_holds: u64 = 0,
     pub const TapRows = @import("cuda_draft.zig").TapRows;
     /// all: every stream is a pool lane (TF_QWEN_KV_PAGES_ALL), so the drafter keeps no ring of its own.
     pub const RingOf = struct { ctx: *anyopaque, ring: *const fn (*anyopaque, *Stream) ?u64, all: bool = false };
@@ -399,6 +401,8 @@ pub fn DraftOf(comptime E: type) type {
 
     pub fn selectHoldRows(d: *Self, ctx: *Ctx, it: dr.Hold, rows: usize) !void {
         ctx.grown = 0;
+        // a NaN-scored row leaves the top-k's sentinel ids past the vocabulary: no walk may index the codebooks by them
+        if (!tree.usable(d.candidates(rows), rows, d.c.vocab)) return d.fillers(ctx, it, rows);
         // a sampled hold's candidates ranked as its target draw ranks them (its seed, each draft's position)
         d.drawn = .{ .sampling = it.sampling, .position = it.position };
         defer d.drawn = .{};
@@ -414,6 +418,18 @@ pub fn DraftOf(comptime E: type) type {
             d.select(ctx, it.pending, rows);
             ctx.held_n = @min(it.depth, rows);
         }
+    }
+
+    /// A hold whose rows are unusable: the pending token for each draft it was asked (as a restored prompt's fillers,
+    /// the verify keeps one only where the target draws it), and the stream's window emptied, so the rows that fed
+    /// the non-finite frame are not attended again; the next absorbs refill it.
+    fn fillers(d: *Self, ctx: *Ctx, it: dr.Hold, rows: usize) void {
+        const limit = if (d.c.block == 16) d.tree_nodes else 0;
+        ctx.held_n = if (it.lanes) |shape| shape.parents.len else if (limit > 0) @min(it.depth, ctx.held.len) else @min(it.depth, rows);
+        @memset(ctx.held[0..ctx.held_n], it.pending);
+        ctx.begin = ctx.end;
+        d.unusable_holds += 1;
+        if (d.unusable_holds & (d.unusable_holds - 1) == 0) std.log.warn("DFlash2: a hold's draft rows came back non-finite ({d} so far, the latest at position {d}); it drafts the pending token and the stream's draft context restarts", .{ d.unusable_holds, it.position });
     }
 
     // the Drafter contract
