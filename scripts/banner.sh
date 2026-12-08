@@ -3,6 +3,7 @@ banner() {
   local c=${C:-} d=${D:-} r=${R:-}
   local variant="35B-A3B ${MODEL_PRECISION^^}"
   [[ "${CYBER:-0}" == "1" ]] && variant="Cyber-Frost 35B FP8"
+  [[ "${JARVIS:-0}" == "1" ]] && variant="35B-A3B JARVIS FP8"
   [[ -n "${LOOP_PASSES:-}" && "${LOOP_PASSES:-1}" != "1" ]] && variant="${variant} · Looped T=${LOOP_PASSES}"
   printf '%s' "$c"
   cat <<'ART'

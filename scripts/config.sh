@@ -8,12 +8,22 @@ CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-fp8}"
 
 # Optional Cyber-Frost variant: 0 (default, Qwen4-35B-A3B) | 1 (Blackfrost-AI/Cyber-Frost-35B-FP8)
 CYBER="${CYBER:-0}"
-# Model precision: fp8 (default) | bf16 (opt-in, ignored when CYBER=1)
+# Optional JARVIS voice-assistant tune: 0 (default, Qwen4-35B-A3B) | 1 (zisbraindead/Qwen4-35B-A3B-JARVIS-FP8)
+JARVIS="${JARVIS:-0}"
+if [[ "$CYBER" == "1" && "$JARVIS" == "1" ]]; then
+  printf '[%s] ERROR: CYBER=1 and JARVIS=1 select different models; set only one\n' "$(date +%H:%M:%S)" >&2
+  exit 1
+fi
+# Model precision: fp8 (default) | bf16 (opt-in, ignored when CYBER=1 or JARVIS=1)
 MODEL_PRECISION="${MODEL_PRECISION:-fp8}"
 if [[ "$CYBER" == "1" ]]; then
   MODEL_ID="${MODEL_ID:-Blackfrost-AI/Cyber-Frost-35B-FP8}"
   SERVED_NAME="${SERVED_NAME:-Cyber-Frost-35B-FP8}"
   DFLASH_MODEL="${DFLASH_MODEL:-Blackfrost-AI/Cyber-Frost-35B-DFlash2}"
+elif [[ "$JARVIS" == "1" ]]; then
+  # A weight edit of Qwen4-35B-A3B-FP8 (same architecture and tokenizer), so the stock DFlash2 drafter applies.
+  MODEL_ID="${MODEL_ID:-zisbraindead/Qwen4-35B-A3B-JARVIS-FP8}"
+  SERVED_NAME="${SERVED_NAME:-Qwen4-35B-A3B-JARVIS}"
 else
   case "$MODEL_PRECISION" in
     fp8)
