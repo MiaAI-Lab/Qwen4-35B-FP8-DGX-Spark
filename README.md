@@ -17,7 +17,7 @@
   <img src=".github/banner.webp" alt="Qwen4-35B-A3B FP8 for DGX Spark" width="100%" />
 </p>
 
-High-performance local serving, custom Blackwell CUDA kernels, DFlash2 speculative drafting, opt-in Looped recurrent depth, reproducible benchmarks, and quality verification for **`Qwen/Qwen4-35B-A3B-FP8`** (plus opt-in BF16 and `Blackfrost-AI/Cyber-Frost-35B-FP8`) on **NVIDIA DGX Spark (GB10, `sm_121`)** using **TensorFold (`flashnext`)**.
+High-performance local serving, custom Blackwell CUDA kernels, DFlash2 speculative drafting, opt-in Looped recurrent depth, reproducible benchmarks, and quality verification for **`Qwen/Qwen4-35B-A3B-FP8`** (plus opt-in BF16, `Blackfrost-AI/Cyber-Frost-35B-FP8`, and the `zisbraindead/Qwen4-35B-A3B-JARVIS-FP8` voice-assistant tune) on **NVIDIA DGX Spark (GB10, `sm_121`)** using **TensorFold (`flashnext`)**.
 
 ---
 
@@ -123,6 +123,7 @@ HF_HUB_DISABLE_XET=1 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --max-workers 4
 ./start.sh              # Start OpenAI-compatible server on http://0.0.0.0:8888/v1
 ./start.sh restart      # Restart with current scripts/config.sh or .env settings
 CYBER=1 ./start.sh restart  # Load Blackfrost-AI/Cyber-Frost-35B-FP8 instead (opt-in)
+JARVIS=1 ./start.sh restart # Load zisbraindead/Qwen4-35B-A3B-JARVIS-FP8 instead (opt-in)
 ./stop.sh               # Stop and remove container
 ```
 
@@ -163,6 +164,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 |---|---:|---|
 | `MODEL_PRECISION` | `fp8` | `fp8` (`Qwen/Qwen4-35B-A3B-FP8`) or `bf16` (`Qwen/Qwen4-35B-A3B`) |
 | `CYBER` | `0` | Opt-in: set `CYBER=1` to load [`Blackfrost-AI/Cyber-Frost-35B-FP8`](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B-FP8) with [`Blackfrost-AI/Cyber-Frost-35B-DFlash2`](https://huggingface.co/Blackfrost-AI/Cyber-Frost-35B-DFlash2) |
+| `JARVIS` | `0` | Opt-in: set `JARVIS=1` to load the [`zisbraindead/Qwen4-35B-A3B-JARVIS-FP8`](https://huggingface.co/zisbraindead/Qwen4-35B-A3B-JARVIS-FP8) voice-assistant tune (served as `Qwen4-35B-A3B-JARVIS`, stock DFlash2 drafter; not combinable with `CYBER=1`) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | Server bind address and port |
 | `CONTEXT` | `524288` | Default 512K context window (up to `1048576` / 1M max supported) |
 | `KV_DTYPE` | `fp8` | KV cache precision (`fp8` or `bf16`) |
@@ -188,6 +190,48 @@ Support for **`RadixArk/Qwen4-35B-A3B-Dflash2`** (`~0.75 GiB`, block-8 causal sp
 ./start.sh restart             # Default: DFlash2 drafter (512K ctx, 16 streams)
 DFLASH=0 ./start.sh restart    # Switch to built-in MTP drafter
 ```
+
+---
+
+## JARVIS Voice-Assistant Tune (Opt-In)
+
+Built-in support for **[`zisbraindead/Qwen4-35B-A3B-JARVIS-FP8`](https://huggingface.co/zisbraindead/Qwen4-35B-A3B-JARVIS-FP8)**, a weight edit of `Qwen/Qwen4-35B-A3B-FP8` for voice assistants: it answers by calling a `speak` tool instead of writing assistant text, so a client can send every reply straight to text-to-speech. Architecture, tokenizer, and FP8 layout are those of the stock model, so it runs on the same kernels with the stock `RadixArk/Qwen4-35B-A3B-Dflash2` drafter. Disabled by default.
+
+1. **Download the weights**:
+   ```bash
+   HF_HUB_DISABLE_XET=1 hf download zisbraindead/Qwen4-35B-A3B-JARVIS-FP8 --max-workers 4
+   ```
+
+2. **Launch with `JARVIS=1`** (no rebuild needed):
+   ```bash
+   JARVIS=1 ./start.sh restart    # Served as Qwen4-35B-A3B-JARVIS
+   ./start.sh restart             # Return to stock Qwen4-35B-FP8
+   ```
+
+3. **Give it a tool to speak through** (`speak`, plus `done` to end the turn) next to your own tools:
+   ```bash
+   curl http://127.0.0.1:8888/v1/chat/completions \
+     -H "Content-Type: application/json" \
+     -d '{
+       "model": "Qwen4-35B-A3B-JARVIS",
+       "messages": [
+         {"role": "system", "content": "You are a voice assistant running on a home device. You can use the tools provided."},
+         {"role": "user", "content": "What is the capital of France?"}
+       ],
+       "tools": [
+         {"type": "function", "function": {"name": "speak",
+           "description": "Say something out loud to the user (text-to-speech). This is the ONLY way to talk to the user: answers, confirmations, small talk, explanations. Write for speech: short, no markdown.",
+           "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "What to say."}}, "required": ["text"]}}},
+         {"type": "function", "function": {"name": "done",
+           "description": "End the current turn. Call once the request is fully handled.",
+           "parameters": {"type": "object", "properties": {}, "required": []}}}
+       ],
+       "max_tokens": 1024
+     }'
+   ```
+   The reply is a `speak` tool call, not text. Answer it with a tool message and ask again; the model then calls `done`, which the client treats as the end of the turn.
+
+The tune needs the `speak` tool: as a plain chat model, or with tools but no `speak`, it does worse than stock. The full tool set (including `ask_user`), client notes, and measurements on voice-assistant scenarios, BFCL v4, and tau2-bench are on the [model card](https://huggingface.co/zisbraindead/Qwen4-35B-A3B-JARVIS-FP8). FP8 only: `MODEL_PRECISION` is ignored when `JARVIS=1`.
 
 ---
 
