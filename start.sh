@@ -72,6 +72,20 @@ else
   if [[ -z "$SNAPSHOT_DIR" && -f "$HOME/models/hf/${MODEL_ID##*/}/config.json" ]]; then
     SNAPSHOT_DIR="$HOME/models/hf/${MODEL_ID##*/}"
   fi
+  # Not found (or incomplete download without config.json): fetch it into the HF cache.
+  if [[ -z "$SNAPSHOT_DIR" || ! -f "$SNAPSHOT_DIR/config.json" ]] && (( ! DRY )); then
+    log "Model $MODEL_ID not found locally; downloading into $HF_CACHE (this can take a while)..."
+    if command -v hf >/dev/null 2>&1; then
+      HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 hf download "$MODEL_ID" --max-workers 4
+    elif command -v huggingface-cli >/dev/null 2>&1; then
+      HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 huggingface-cli download "$MODEL_ID" --max-workers 4
+    else
+      die "Model $MODEL_ID not found and neither 'hf' nor 'huggingface-cli' is installed."
+    fi
+    if [[ -d "$MODEL_CACHE_DIR/snapshots" ]]; then
+      SNAPSHOT_DIR="$(find "$MODEL_CACHE_DIR/snapshots" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    fi
+  fi
 fi
 [[ -n "$SNAPSHOT_DIR" && -f "$SNAPSHOT_DIR/config.json" ]] || die "Model $MODEL_ID not found in $HF_CACHE or $HOME/models/hf/${MODEL_ID##*/}. Run: hf download $MODEL_ID (or set MODEL_DIR=/path/to/model)"
 
@@ -208,9 +222,9 @@ if (( USE_DFLASH )); then
     if [[ -z "$HOST_DFLASH_DIR" ]] && (( ! DRY )); then
       log "DFlash2 drafter $DFLASH_MODEL not found locally; downloading..."
       if command -v hf >/dev/null 2>&1; then
-        HF_HUB_DISABLE_XET=1 hf download "$DFLASH_MODEL" --max-workers 4
+        HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 hf download "$DFLASH_MODEL" --max-workers 4
       elif command -v huggingface-cli >/dev/null 2>&1; then
-        HF_HUB_DISABLE_XET=1 huggingface-cli download "$DFLASH_MODEL" --max-workers 4
+        HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 huggingface-cli download "$DFLASH_MODEL" --max-workers 4
       else
         die "DFlash2 drafter $DFLASH_MODEL not found and neither 'hf' nor 'huggingface-cli' is installed."
       fi
