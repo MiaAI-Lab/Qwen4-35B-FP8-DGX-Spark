@@ -72,6 +72,20 @@ else
   if [[ -z "$SNAPSHOT_DIR" && -f "$HOME/models/hf/${MODEL_ID##*/}/config.json" ]]; then
     SNAPSHOT_DIR="$HOME/models/hf/${MODEL_ID##*/}"
   fi
+  # Not found (or incomplete download without config.json): fetch it into the HF cache.
+  if [[ -z "$SNAPSHOT_DIR" || ! -f "$SNAPSHOT_DIR/config.json" ]] && (( ! DRY )); then
+    log "Model $MODEL_ID not found locally; downloading into $HF_CACHE (this can take a while)..."
+    if command -v hf >/dev/null 2>&1; then
+      HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 hf download "$MODEL_ID" --max-workers 4
+    elif command -v huggingface-cli >/dev/null 2>&1; then
+      HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 huggingface-cli download "$MODEL_ID" --max-workers 4
+    else
+      die "Model $MODEL_ID not found and neither 'hf' nor 'huggingface-cli' is installed."
+    fi
+    if [[ -d "$MODEL_CACHE_DIR/snapshots" ]]; then
+      SNAPSHOT_DIR="$(find "$MODEL_CACHE_DIR/snapshots" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    fi
+  fi
 fi
 [[ -n "$SNAPSHOT_DIR" && -f "$SNAPSHOT_DIR/config.json" ]] || die "Model $MODEL_ID not found in $HF_CACHE or $HOME/models/hf/${MODEL_ID##*/}. Run: hf download $MODEL_ID (or set MODEL_DIR=/path/to/model)"
 
@@ -84,16 +98,32 @@ else
   CONTAINER_MODEL_PATH="/model"
 fi
 # If checkpoint lacks tokenizer.json or chat_template.jinja (e.g. tiktoken-only Qwen4/Cyber-Frost), copy from Qwen4's tokenizer-compat/.
+# Cyber-Frost ships only tiktoken.model (same BPE vocab and special tokens as Qwen4) and no tokenizer-compat/,
+# so fetch just tokenizer-compat/ (~17 MB) from the base Qwen4 repo when no local copy exists.
+BASE_TOKENIZER_REPO="${BASE_TOKENIZER_REPO:-Qwen/Qwen4-35B-A3B-FP8}"
+if [[ ! -f "$SNAPSHOT_DIR/tokenizer.json" && ! -f "$SNAPSHOT_DIR/tokenizer-compat/tokenizer.json" ]] && (( ! DRY )) \
+   && [[ -z "$(find "$HF_CACHE/hub/models--${BASE_TOKENIZER_REPO//\//--}/snapshots" -maxdepth 3 -name tokenizer.json 2>/dev/null | head -n 1)" ]]; then
+  log "Checkpoint has no tokenizer.json; fetching tokenizer-compat/ from $BASE_TOKENIZER_REPO..."
+  if command -v hf >/dev/null 2>&1; then
+    HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 hf download "$BASE_TOKENIZER_REPO" --include 'tokenizer-compat/*' >/dev/null || true
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 huggingface-cli download "$BASE_TOKENIZER_REPO" --include 'tokenizer-compat/*' >/dev/null || true
+  fi
+fi
 if [[ ! -f "$SNAPSHOT_DIR/tokenizer.json" ]]; then
   FALLBACK_TOK=""
   if [[ -f "$SNAPSHOT_DIR/tokenizer-compat/tokenizer.json" ]]; then
     FALLBACK_TOK="$(readlink -f "$SNAPSHOT_DIR/tokenizer-compat/tokenizer.json")"
   else
-    FALLBACK_TOK="$(find "$HF_CACHE/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots" -maxdepth 3 -name tokenizer.json 2>/dev/null | head -n 1 || true)"
+    FALLBACK_TOK="$(find "$HF_CACHE/hub/models--${BASE_TOKENIZER_REPO//\//--}/snapshots" -maxdepth 3 -name tokenizer.json 2>/dev/null | head -n 1 || true)"
     [[ -n "$FALLBACK_TOK" ]] && FALLBACK_TOK="$(readlink -f "$FALLBACK_TOK")"
   fi
   if [[ -n "$FALLBACK_TOK" && -f "$FALLBACK_TOK" ]]; then
     cp "$FALLBACK_TOK" "$SNAPSHOT_DIR/tokenizer.json" 2>/dev/null || EXTRA_MOUNTS+=(-v "$FALLBACK_TOK:$CONTAINER_MODEL_PATH/tokenizer.json:ro")
+  fi
+  # TensorFold needs tokenizer.json: fail now instead of after the 600 s readiness timeout.
+  if [[ -z "$FALLBACK_TOK" || ! -f "$FALLBACK_TOK" ]] && (( ! DRY )); then
+    die "No tokenizer.json for $MODEL_ID and none found in $BASE_TOKENIZER_REPO. Run: hf download $BASE_TOKENIZER_REPO --include 'tokenizer-compat/*'"
   fi
 fi
 if [[ ! -f "$SNAPSHOT_DIR/chat_template.jinja" ]] && ! grep -q '"chat_template"' "$SNAPSHOT_DIR/tokenizer_config.json" 2>/dev/null; then
@@ -101,7 +131,7 @@ if [[ ! -f "$SNAPSHOT_DIR/chat_template.jinja" ]] && ! grep -q '"chat_template"'
   if [[ -f "$SNAPSHOT_DIR/tokenizer-compat/chat_template.jinja" ]]; then
     FALLBACK_TPL="$(readlink -f "$SNAPSHOT_DIR/tokenizer-compat/chat_template.jinja")"
   else
-    FALLBACK_TPL="$(find "$HF_CACHE/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots" -maxdepth 3 -name chat_template.jinja 2>/dev/null | head -n 1 || true)"
+    FALLBACK_TPL="$(find "$HF_CACHE/hub/models--${BASE_TOKENIZER_REPO//\//--}/snapshots" -maxdepth 3 -name chat_template.jinja 2>/dev/null | head -n 1 || true)"
     [[ -n "$FALLBACK_TPL" ]] && FALLBACK_TPL="$(readlink -f "$FALLBACK_TPL")"
   fi
   if [[ -n "$FALLBACK_TPL" && -f "$FALLBACK_TPL" ]]; then
@@ -208,9 +238,9 @@ if (( USE_DFLASH )); then
     if [[ -z "$HOST_DFLASH_DIR" ]] && (( ! DRY )); then
       log "DFlash2 drafter $DFLASH_MODEL not found locally; downloading..."
       if command -v hf >/dev/null 2>&1; then
-        HF_HUB_DISABLE_XET=1 hf download "$DFLASH_MODEL" --max-workers 4
+        HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 hf download "$DFLASH_MODEL" --max-workers 4
       elif command -v huggingface-cli >/dev/null 2>&1; then
-        HF_HUB_DISABLE_XET=1 huggingface-cli download "$DFLASH_MODEL" --max-workers 4
+        HF_HOME="$HF_CACHE" HF_HUB_DISABLE_XET=1 huggingface-cli download "$DFLASH_MODEL" --max-workers 4
       else
         die "DFlash2 drafter $DFLASH_MODEL not found and neither 'hf' nor 'huggingface-cli' is installed."
       fi
