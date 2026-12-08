@@ -178,6 +178,20 @@ fn logitAt(c: Candidates, r: usize, j: usize) f32 {
     return @bitCast(ids(c, r)[c.layout.logits + j]);
 }
 
+/// Whether rows [0, rows) hold candidates a walk may read: every id inside the vocabulary, no NaN or +inf logit.
+/// A row the head scored as NaN leaves the top-k's sentinel (id 0xFFFFFFFF, logit -inf) in its slots, and a walk
+/// would index the selector codebooks with that id.
+pub fn usable(c: Candidates, rows: usize, vocab: usize) bool {
+    for (0..rows) |r| {
+        for (0..c.topk) |j| {
+            if (idAt(c, r, j) >= vocab) return false;
+            const v = logitAt(c, r, j);
+            if (std.math.isNan(v) or v == std.math.inf(f32)) return false;
+        }
+    }
+    return true;
+}
+
 /// Row `r`'s candidates after `pred` as log-chances: softmax of (unary + edge x selector) / scale.
 fn chancesAfter(c: Candidates, r: usize, pred: u32, out: *[lp_top]f64) void {
     const row = if (c.table) tableRow(c, r, pred) else null;
@@ -323,6 +337,35 @@ test "best first: a node's children follow it, the cheapest open node first, cha
     try std.testing.expectEqual(@as(i32, -1), parents[0]);
     for (parents[0..n], 0..) |p, i| try std.testing.expect(p < @as(i32, @intCast(i)));
     for (tokens[0..n], parents[0..n]) |t, p| try std.testing.expectEqual(p >= 0, t >= 10); // row 1's ids under row 0's
+}
+
+test "usable: rows the top-k left with its sentinel (a NaN-scored row) are refused before a walk reads them" {
+    var words: [2 * lp_words * 4]u8 = @splat(0);
+    const w = std.mem.bytesAsSlice(u32, &words);
+    for (0..2) |r| for (0..2) |j| {
+        w[r * lp_words + 2 + j] = @intCast(10 * r + j);
+        w[r * lp_words + 2 + lp_top + j] = @bitCast(@as(f32, 1));
+    };
+    const zeros: [64]u16 = @splat(0);
+    var c: Candidates = .{ .words = &words, .projected = std.mem.sliceAsBytes(zeros[0..4]), .topk = 2, .rank = 2, .predecessor = &zeros, .successor = &zeros };
+    try std.testing.expect(usable(c, 2, 32));
+    try std.testing.expect(!usable(c, 2, 11)); // id 11 sits past an 11-token vocabulary
+    // tf_topk_merge over a NaN row: no value beats its start, so a slot keeps id 0xFFFFFFFF and logit -inf
+    w[lp_words + 2 + 1] = 0xFFFFFFFF;
+    w[lp_words + 2 + lp_top + 1] = @bitCast(-std.math.inf(f32));
+    try std.testing.expect(usable(c, 1, 32)); // the first row alone is whole
+    try std.testing.expect(!usable(c, 2, 32));
+    w[lp_words + 2 + 1] = 11;
+    w[lp_words + 2 + lp_top + 1] = @bitCast(std.math.nan(f32));
+    try std.testing.expect(!usable(c, 2, 32));
+    w[lp_words + 2 + lp_top + 1] = @bitCast(-std.math.inf(f32)); // a -inf logit under a real id is a candidate
+    try std.testing.expect(usable(c, 2, 32));
+    // rows apart (HIP's downloads) are read the same way
+    const ids_apart = [_]u32{ 0, 1, 10, 0xFFFFFFFF };
+    const logits_apart = [_]f32{ 1, 1, 1, -std.math.inf(f32) };
+    c.apart = .{ .ids = &ids_apart, .logits = &logits_apart, .projected = &.{} };
+    try std.testing.expect(usable(c, 1, 32));
+    try std.testing.expect(!usable(c, 2, 32));
 }
 
 test "DSpine table: each row's pick follows its sender's row; unary logits alone (no second pass) pick otherwise" {

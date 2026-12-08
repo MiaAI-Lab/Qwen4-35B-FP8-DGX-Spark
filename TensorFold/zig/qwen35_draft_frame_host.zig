@@ -94,6 +94,8 @@ const Record = struct {
     pub var token_bias: u32 = 0;
     var block: usize = 8;
     pub var staged_words: usize = 0;
+    /// Staged rows [lo, hi) the head scored as NaN: tf_topk_merge leaves its sentinel in them (id 0xFFFFFFFF, -inf).
+    pub var sentinel_rows: [2]usize = .{ 0, 0 };
     var head_projections: [8]HeadProjection = undefined;
     var head_projection_count: usize = 0;
     fn launch(f: cuda.abi.Function, x: c_uint, _: c_uint, z: c_uint, threads: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
@@ -142,6 +144,10 @@ const Record = struct {
                 words[local * 43 + 3] = @intCast(128 + Record.token_bias + row / (block - 1));
                 words[local * 43 + 22] = @bitCast(@as(f32, 1) + @as(f32, @floatFromInt(Record.token_bias)));
                 words[local * 43 + 23] = @bitCast(@as(f32, @floatFromInt(Record.token_bias)));
+                if (row >= sentinel_rows[0] and row < sentinel_rows[1]) for (0..2) |j| {
+                    words[local * 43 + 2 + j] = 0xFFFFFFFF;
+                    words[local * 43 + 22 + j] = @bitCast(-std.math.inf(f32));
+                };
             }
         }
         downloads += 1;
@@ -223,6 +229,7 @@ fn actualFrame(block: usize) !void {
     d.tree_nodes = try q.draft.tree.nodes(); // as Draft.init reads it
     d.streams = .empty;
     d.trace = null;
+    d.unusable_holds = 0;
     defer d.streams.deinit(a);
     d.selection_base = 0;
     inline for (@typeInfo(@TypeOf(d.fns)).@"struct".field_names) |name| @field(d.fns, name) = function(&driver, 10);
@@ -295,6 +302,24 @@ fn actualFrame(block: usize) !void {
             }
         }
     }
+    // Rows the head scored as NaN come back from the top-k as its sentinel: those streams draft their pending token
+    // and restart their windows, where a walk would index the codebooks with id 0xFFFFFFFF; the others are untouched.
+    {
+        const per = F.selectionRowsFor(&d, holds[0..4]);
+        Record.sentinel_rows = .{ per, 3 * per }; // stream 1 (a chain, a grown tree at block 16) and stream 2 (lanes)
+        defer Record.sentinel_rows = .{ 0, 0 };
+        try d.drafter().hold(holds[0..4]);
+        try std.testing.expectEqual(@as(u64, 2), d.unusable_holds);
+        for (contexts[0..4], holds[0..4], 0..) |*ctx, it, i| {
+            if (i == 1 or i == 2) {
+                try std.testing.expectEqual(@as(usize, if (it.lanes != null) 7 else it.depth), ctx.held_n);
+                for (ctx.held[0..ctx.held_n]) |token| try std.testing.expectEqual(it.pending, token);
+                try std.testing.expectEqual(@as(usize, 0), ctx.grown);
+                try std.testing.expectEqual(ctx.end, ctx.begin);
+                ctx.begin = i; // as the setup left it
+            } else for (ctx.held[0..ctx.held_n]) |token| try std.testing.expect(token == 17 + i or token == 128 + i);
+        }
+    }
     Record.fail = true;
     for (contexts[0..8]) |*ctx| ctx.grown = 2;
     Record.waits = 0;
@@ -365,6 +390,23 @@ fn actualFrame(block: usize) !void {
         try std.testing.expectEqualSlices(u32, split_held[i][0..ctx.held_n], ctx.held[0..ctx.held_n]);
     }
     if (block == 16) try traceRounds(&d, contexts[0..2], holds[0..2]);
+
+    // The spanned head (every stream narrow): a sentinel column keeps its id past the vocabulary instead of
+    // overflowing the tail's shift, and the hold refuses it as the full head's does.
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), F.columnId(0xFFFFFFFF));
+    try std.testing.expectEqual(@as(u32, 248319), F.columnId(98591));
+    contexts[1].wide = false;
+    d.full_head = false;
+    for (contexts[0..2], holds[0..2]) |ctx, *it| it.position = ctx.end + 1; // past the trace rounds' absorbs
+    Record.sentinel_rows = .{ 0, per }; // stream 0
+    defer Record.sentinel_rows = .{ 0, 0 };
+    Record.head_projection_count = 0;
+    const before = d.unusable_holds;
+    try d.drafter().hold(holds[0..2]);
+    try std.testing.expectEqual(before + 1, d.unusable_holds);
+    for (contexts[0].held[0..contexts[0].held_n]) |token| try std.testing.expectEqual(holds[0].pending, token);
+    try std.testing.expectEqual(contexts[0].end, contexts[0].begin);
+    for (contexts[1].held[0..contexts[1].held_n]) |token| try std.testing.expect(token == 18 or token == 129);
 }
 
 fn traceRounds(d: *q.draft.Draft, contexts: []q.draft.Ctx, source: []lanes.drafter.Hold) !void {

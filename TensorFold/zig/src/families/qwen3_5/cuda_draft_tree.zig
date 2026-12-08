@@ -10,6 +10,7 @@ pub const GrowNode = walker.GrowNode;
 pub const GrowTrace = walker.GrowTrace;
 pub const chain = walker.chain;
 pub const lanesOf = walker.lanesOf;
+pub const usable = walker.usable;
 
 /// A grown tree's nodes at most: walker.nodes under the engine's window, 0 under TF_NO_TREES.
 pub fn nodes() !usize {
