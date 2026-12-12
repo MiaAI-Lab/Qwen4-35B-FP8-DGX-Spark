@@ -58,13 +58,18 @@ if (-not $SkipEngineCheck) {
 # and the build caches are never staged.
 $entries = @()
 foreach ($name in @('menu.bat', 'menu.ps1', 'start.ps1', 'start-mtp.ps1', 'start-dflash2.ps1', 'stop.ps1', '.env.example_windows',
-                    'README.md', 'README.zh-CN.md', 'README.upstream.md', 'LICENSE', 'NOTICE.md',
-                    'THIRD-PARTY-LICENSES.md')) {
+                    'README.md', 'README_RTX_Spark.md', 'LICENSE', 'NOTICE')) {
   $entries += @{ From = (Join-Path $Root $name); To = $name }
 }
 foreach ($name in @('config.ps1', 'prepare.ps1', 'winproc.ps1', 'banner.ps1', 'download-model.ps1',
                     'package-release.ps1', 'apply-windows-patches.ps1')) {
   $entries += @{ From = (Join-Path $Root "scripts\$name"); To = "scripts\$name" }
+}
+# The README benchmark tables link the SparkDash panels; ship them so the links resolve offline.
+foreach ($mode in @('mtp', 'dflash2')) {
+  foreach ($panel in @('prose', 'code', 'prefill', 'quality', 'tool_eval_bench')) {
+    $entries += @{ From = (Join-Path $Root "results_rtx_spark\$mode\$panel.png"); To = "results_rtx_spark\$mode\$panel.png" }
+  }
 }
 $entries += @{ From = $engine; To = 'TensorFold\dist\native\bin\tensorfold-native.exe' }
 foreach ($name in @('turbojpeg.dll', 'webpdecoder.dll', 'tfgrammar.dll', 'vision-libs.lock.json')) {
