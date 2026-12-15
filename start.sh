@@ -178,9 +178,14 @@ if [[ -n "${LOOP_PASSES:-}" ]]; then
 fi
 if [[ "${LOOP_PASSES:-1}" != "1" ]] || [[ -n "${LOOP_DIR:-}" ]]; then
   if [[ -n "${LOOP_DIR:-}" ]]; then
-    RESOLVED_LOOP_DIR="$LOOP_DIR"
-    if [[ "$RESOLVED_LOOP_DIR" == "$HF_CACHE/"* ]]; then
-      RESOLVED_LOOP_DIR="/huggingface/${RESOLVED_LOOP_DIR#$HF_CACHE/}"
+    if [[ "$LOOP_DIR" == "/huggingface/"* ]]; then
+      RESOLVED_LOOP_DIR="$LOOP_DIR"
+    elif [[ "$LOOP_DIR" == "$HF_CACHE/"* ]]; then
+      RESOLVED_LOOP_DIR="/huggingface/${LOOP_DIR#$HF_CACHE/}"
+    else
+      (( DRY )) || [[ -d "$LOOP_DIR" ]] || die "LOOP_DIR not found on host: $LOOP_DIR"
+      DOCKER_CMD+=(-v "$LOOP_DIR:/loop_adapter:ro")
+      RESOLVED_LOOP_DIR="/loop_adapter"
     fi
   else
     RESOLVED_LOOP_DIR="/huggingface/loop_adapters/Looped-Qwen4-35B-A3B/mlx/default_t${LOOP_PASSES}"
