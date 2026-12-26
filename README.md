@@ -111,6 +111,8 @@ Every optimization wave is gated on executable correctness, long-context recall,
 
 ### 2. Download Model Weights
 
+`./start.sh` downloads the selected checkpoint and DFlash2 drafter into `~/.cache/huggingface` when they are missing. You can still pre-download:
+
 ```bash
 # Download model weights + DFlash2 drafter (~0.75 GiB) into ~/.cache/huggingface
 HF_HUB_DISABLE_XET=1 hf download Qwen/Qwen4-35B-A3B-FP8 --max-workers 4
@@ -157,7 +159,9 @@ python3 scripts/hard_quality_eval.py  # 21-task hard math, code, logic, 8K needl
 
 ## Configuration
 
-All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overridden via environment variables or a local `.env` file (no rebuild required):
+All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overridden via environment variables or a local `.env` file (no rebuild required). Copy [`.env.example`](.env.example) to `.env` to start from the optimized defaults.
+
+Default serving caps runaway thinking so short `max_tokens` requests still leave room for an answer: `THINKING_BUDGET=2048`, `THINKING_RESERVE=2048`, `--loop-guard`, and `--tool-think-close`. Set `THINKING_BUDGET=0` and `THINKING_RESERVE=0` to restore unlimited reasoning. First boot waits up to `WAIT_TIMEOUT=1800` seconds because a cold FP8 load on Spark can take well over 10 minutes.
 
 | Variable | Default | Description |
 |---|---:|---|
@@ -177,6 +181,10 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `VISION` / `VISION_MAX_IMAGES` | `1` / `50` | Enable multimodal vision support |
 | `LOOP_PASSES` / `LOOP_CD_OMEGA` | unset | Opt-in Looped recurrent depth (`2` or `3` passes; optional LoopCD-Hidden) |
 | `DFLASH` / `DFLASH_MODEL` / `DFLASH_TAP` | `1` / `RadixArk/Qwen4-35B-A3B-Dflash2` / `6` | DFlash2 speculative drafter (default on single-GPU; set `DFLASH=0` for built-in MTP) |
+| `THINKING_BUDGET` / `THINKING_RESERVE` | `2048` / `2048` | Cap reasoning tokens; keep `max_tokens` for the answer. `0` disables each cap |
+| `REASONING_EFFORT` | unset | Optional `low`, `medium`, `high`, or `xhigh` when the chat template supports it |
+| `LOOP_GUARD` / `TOOL_THINK_CLOSE` | `1` / `1` | Stop repetition loops; close thinking in time for a required tool call |
+| `WAIT_TIMEOUT` | `1800` | Seconds to wait for `/v1/models` on first boot |
 
 ---
 

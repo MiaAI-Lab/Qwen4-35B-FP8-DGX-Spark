@@ -11,7 +11,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
-WAIT_TIMEOUT="${WAIT_TIMEOUT:-600}"
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-1800}"
 MODE=start
 case "${1:-}" in
   restart) MODE=restart; shift ;;
@@ -36,6 +36,17 @@ SERVE_ARGS=(
 )
 if [[ -n "${PROMPT_CACHE_GIB:-}" ]]; then SERVE_ARGS+=(--prompt-cache-gib "$PROMPT_CACHE_GIB"); fi
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
+if [[ "$THINKING" == 1 && "${THINKING_BUDGET:-0}" != 0 ]]; then
+  SERVE_ARGS+=(--thinking-budget "$THINKING_BUDGET")
+fi
+if [[ "$THINKING" == 1 && "${THINKING_RESERVE:-0}" != 0 ]]; then
+  SERVE_ARGS+=(--thinking-reserve "$THINKING_RESERVE")
+fi
+if [[ -n "${REASONING_EFFORT:-}" ]]; then
+  SERVE_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
+fi
+if [[ "${LOOP_GUARD:-0}" == 1 ]]; then SERVE_ARGS+=(--loop-guard); fi
+if [[ "${TOOL_THINK_CLOSE:-0}" == 1 ]]; then SERVE_ARGS+=(--tool-think-close); fi
 [[ "$DRAFTS" == 1 ]] || SERVE_ARGS+=(--no-drafts)
 if [[ "${VISION:-1}" == 1 ]]; then SERVE_ARGS+=(--vision --vision-max-images "$VISION_MAX_IMAGES"); fi
 
@@ -46,6 +57,31 @@ running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/de
 served_name() {
   curl -s --max-time 5 "$URL/v1/models" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
+}
+
+ensure_hf_cli() {
+  if command -v hf >/dev/null 2>&1 || command -v huggingface-cli >/dev/null 2>&1; then
+    return 0
+  fi
+  local dir
+  for dir in "$HOME/.venv-hf/bin" "$HOME/.local/bin"; do
+    if [[ -x "$dir/hf" || -x "$dir/huggingface-cli" ]]; then
+      PATH="$dir:$PATH"
+      return 0
+    fi
+  done
+  return 1
+}
+
+download_repo() {
+  local repo="$1"
+  ensure_hf_cli || die "Need 'hf' or 'huggingface-cli' to download $repo. Install Hugging Face Hub or add it to PATH."
+  log "Downloading $repo into $HF_CACHE..."
+  if command -v hf >/dev/null 2>&1; then
+    HF_HUB_DISABLE_XET=1 hf download "$repo" --max-workers 4
+  else
+    HF_HUB_DISABLE_XET=1 huggingface-cli download "$repo" --max-workers 4
+  fi
 }
 
 command -v docker >/dev/null || die "docker is not installed"
@@ -71,6 +107,16 @@ else
   fi
   if [[ -z "$SNAPSHOT_DIR" && -f "$HOME/models/hf/${MODEL_ID##*/}/config.json" ]]; then
     SNAPSHOT_DIR="$HOME/models/hf/${MODEL_ID##*/}"
+  fi
+fi
+if [[ -z "$SNAPSHOT_DIR" || ! -f "$SNAPSHOT_DIR/config.json" ]]; then
+  if (( DRY )); then
+    die "Model $MODEL_ID not found in $HF_CACHE or $HOME/models/hf/${MODEL_ID##*/}. Run: hf download $MODEL_ID (or set MODEL_DIR=/path/to/model)"
+  fi
+  download_repo "$MODEL_ID"
+  MODEL_CACHE_DIR="$HF_CACHE/hub/models--${MODEL_ID//\//--}"
+  if [[ -d "$MODEL_CACHE_DIR/snapshots" ]]; then
+    SNAPSHOT_DIR="$(find "$MODEL_CACHE_DIR/snapshots" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
   fi
 fi
 [[ -n "$SNAPSHOT_DIR" && -f "$SNAPSHOT_DIR/config.json" ]] || die "Model $MODEL_ID not found in $HF_CACHE or $HOME/models/hf/${MODEL_ID##*/}. Run: hf download $MODEL_ID (or set MODEL_DIR=/path/to/model)"
@@ -206,14 +252,7 @@ if (( USE_DFLASH )); then
       HOST_DFLASH_DIR="$HOME/models/hf/${DFLASH_MODEL##*/}"
     fi
     if [[ -z "$HOST_DFLASH_DIR" ]] && (( ! DRY )); then
-      log "DFlash2 drafter $DFLASH_MODEL not found locally; downloading..."
-      if command -v hf >/dev/null 2>&1; then
-        HF_HUB_DISABLE_XET=1 hf download "$DFLASH_MODEL" --max-workers 4
-      elif command -v huggingface-cli >/dev/null 2>&1; then
-        HF_HUB_DISABLE_XET=1 huggingface-cli download "$DFLASH_MODEL" --max-workers 4
-      else
-        die "DFlash2 drafter $DFLASH_MODEL not found and neither 'hf' nor 'huggingface-cli' is installed."
-      fi
+      download_repo "$DFLASH_MODEL"
       if [[ -d "$DFLASH_CACHE_DIR/snapshots" ]]; then
         HOST_DFLASH_DIR="$(find "$DFLASH_CACHE_DIR/snapshots" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
       fi
