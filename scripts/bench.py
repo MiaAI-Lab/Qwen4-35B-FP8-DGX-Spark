@@ -58,13 +58,14 @@ def req(messages, max_tokens=256, temp=0.0, thinking=False):
     t_end = time.perf_counter()
     pt = (usage or {}).get("prompt_tokens", 0)
     ct = (usage or {}).get("completion_tokens", chunks)
+    rt = ((usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
     ttft = (t_first - t0) if t_first else (t_end - t0)
     gen_t = (t_end - t_first) if t_first and t_end > t_first else 1e-9
     dec_tps = (ct - 1) / gen_t if ct > 1 else ct / (t_end - t0)
     pref_tps = pt / ttft if ttft > 0 else 0
     full_text = "".join(text)
     return {
-        "pt": pt, "ct": ct, "ttft": round(ttft, 4), "total": round(t_end - t0, 4),
+        "pt": pt, "ct": ct, "rt": rt, "ttft": round(ttft, 4), "total": round(t_end - t0, 4),
         "pref_tps": round(pref_tps, 1), "dec_tps": round(dec_tps, 2),
         "text": full_text,
         "preview": full_text[:80].replace("\n", " "),
